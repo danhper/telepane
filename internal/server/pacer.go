@@ -6,10 +6,11 @@ import "time"
 
 // Pacing limits. See docs/protocol.md, "Pacing".
 const (
-	// minFrameInterval caps the frame rate. A capture costs the tmux server
-	// about 3 ms of its single thread, so this also bounds what one viewer can
-	// cost every pane on the host.
-	minFrameInterval = 16 * time.Millisecond
+	// minFrameInterval caps the frame rate at 125 per second. A capture
+	// occupies the tmux server's single thread for 0.6 ms (100x30 pane) to
+	// 1.8 ms (250x70) on a 2024 desktop (BenchmarkCapture in tmuxctl), so
+	// this also bounds what one viewer can cost every pane on the host.
+	minFrameInterval = 8 * time.Millisecond
 	maxFrameInterval = 100 * time.Millisecond
 	// maxInflight is how many frames may be unacknowledged before the server
 	// stops sending. It is what keeps a slow link from building a backlog: the

@@ -89,8 +89,9 @@ telepane requires tmux 3.8 or later on a host. The viewer side needs no tmux.
    frame is captured as one `capture-pane -p -e -N -t %P -S y -E y` per row, all
    in a single control-mode request (`cmd ; cmd ; ...`), plus one
    `display-message -p` for cursor and modes. tmux runs the whole request without
-   returning to its event loop, so the frame is consistent. This costs about 3 ms
-   for 232x71. Each row then starts from default attributes.
+   returning to its event loop, so the frame is consistent. This costs 0.6 ms
+   for a 100x30 pane and 1.8 ms for 250x70 on a 2024 desktop (`BenchmarkCapture`
+   in `internal/tmuxctl`). Each row then starts from default attributes.
 4. **Rows are faithful.** `capture-pane -e` keeps 24-bit colour, underline styles
    and colours, strikethrough and OSC 8 hyperlinks. Cells past the last used cell
    are not emitted, and a TAB stays a literal TAB, so the painter clears a row
