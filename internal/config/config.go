@@ -1,0 +1,185 @@
+// Package config loads the telepane config file and resolves the paths the
+// program uses.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+
+	"github.com/danhper/telepane/internal/tmuxctl"
+	"github.com/danhper/telepane/internal/wire"
+)
+
+// Environment overrides.
+const (
+	EnvConfig     = "TELEPANE_CONFIG"
+	EnvRuntimeDir = "TELEPANE_RUNTIME_DIR"
+)
+
+// Config is the content of config.toml. Every field has a working default, so
+// the file is optional.
+type Config struct {
+	Listen    Listen    `toml:"listen"`
+	Tmux      Tmux      `toml:"tmux"`
+	Peers     Peers     `toml:"peers"`
+	Inventory Inventory `toml:"inventory"`
+	Mirror    []Mirror  `toml:"mirror"`
+}
+
+// Listen configures the daemon's listener.
+type Listen struct {
+	// Addr is the address to listen on. Empty means this host's tailnet
+	// address.
+	Addr string `toml:"addr"`
+	Port int    `toml:"port"`
+}
+
+// Tmux selects the tmux server the daemon serves.
+type Tmux struct {
+	Binary     string `toml:"binary"`
+	SocketName string `toml:"socket_name"`
+	SocketPath string `toml:"socket_path"`
+}
+
+// Peers configures which other hosts the daemon talks to.
+type Peers struct {
+	// Discover finds peers among this user's Tailscale nodes.
+	Discover bool `toml:"discover"`
+	// Hosts lists extra peers as "name" or "name:port".
+	Hosts []string `toml:"hosts"`
+	// AllowUsers lists Tailscale login names accepted besides the daemon's
+	// own user.
+	AllowUsers []string `toml:"allow_users"`
+}
+
+// Inventory configures what the daemon publishes about its panes.
+type Inventory struct {
+	// Options lists tmux user options, such as "@pane_role", whose per-pane
+	// values are included in the inventory.
+	Options []string `toml:"options"`
+}
+
+// Mirror is a directory whose small files are copied to peers.
+type Mirror struct {
+	// Name identifies the mirror on the wire and in the cache path.
+	Name string `toml:"name"`
+	// Path is the directory to mirror. "~" and environment variables are
+	// expanded.
+	Path string `toml:"path"`
+	// Include lists glob patterns, relative to Path, of files to mirror.
+	// Empty means every regular file.
+	Include []string `toml:"include"`
+}
+
+// Default returns the configuration used when no file exists.
+func Default() *Config {
+	return &Config{
+		Listen: Listen{Port: wire.DefaultPort},
+		Peers:  Peers{Discover: true},
+	}
+}
+
+// Load reads the config file at path, or at Path() when path is empty. A
+// missing file yields the defaults.
+func Load(path string) (*Config, error) {
+	if path == "" {
+		path = Path()
+	}
+	cfg := Default()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return cfg, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	dec := toml.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(cfg); err != nil {
+		var strict *toml.StrictMissingError
+		if errors.As(err, &strict) {
+			return nil, fmt.Errorf("%s: unknown setting:\n%s", path, strict.String())
+		}
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func (c *Config) validate() error {
+	if c.Listen.Port <= 0 || c.Listen.Port > 65535 {
+		return fmt.Errorf("listen.port %d is not a valid port", c.Listen.Port)
+	}
+	seen := map[string]bool{}
+	for i := range c.Mirror {
+		m := &c.Mirror[i]
+		if m.Name == "" || strings.ContainsAny(m.Name, `/\`) || m.Name == "." || m.Name == ".." {
+			return fmt.Errorf("mirror %d: name %q must be a plain directory name", i, m.Name)
+		}
+		if seen[m.Name] {
+			return fmt.Errorf("mirror %q is defined twice", m.Name)
+		}
+		seen[m.Name] = true
+		if m.Path == "" {
+			return fmt.Errorf("mirror %q: path is empty", m.Name)
+		}
+		m.Path = ExpandPath(m.Path)
+	}
+	return nil
+}
+
+// Target returns the tmux server the config selects.
+func (c *Config) Target() tmuxctl.Target {
+	return tmuxctl.Target{
+		Binary:     c.Tmux.Binary,
+		SocketName: c.Tmux.SocketName,
+		SocketPath: ExpandPath(c.Tmux.SocketPath),
+	}
+}
+
+// Path returns the config file location: $TELEPANE_CONFIG, else
+// $XDG_CONFIG_HOME/telepane/config.toml, else ~/.config/telepane/config.toml.
+func Path() string {
+	if p := os.Getenv(EnvConfig); p != "" {
+		return p
+	}
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" {
+		home, _ := os.UserHomeDir()
+		base = filepath.Join(home, ".config")
+	}
+	return filepath.Join(base, "telepane", "config.toml")
+}
+
+// RuntimeDir returns the directory for runtime state such as the fleet cache:
+// $TELEPANE_RUNTIME_DIR, else $XDG_RUNTIME_DIR/telepane, else a per-user
+// directory under the system temp dir (macOS has no XDG_RUNTIME_DIR).
+func RuntimeDir() string {
+	if p := os.Getenv(EnvRuntimeDir); p != "" {
+		return p
+	}
+	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
+		return filepath.Join(base, "telepane")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("telepane-%d", os.Getuid()))
+}
+
+// ExpandPath expands a leading "~" and environment variables in p.
+func ExpandPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[1:])
+		}
+	}
+	return os.ExpandEnv(p)
+}

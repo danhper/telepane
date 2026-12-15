@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TMUX_VERSION: "3.8a"
+  # Tests that need tmux fail instead of skipping.
+  TELEPANE_REQUIRE_TMUX: "1"
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install tmux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
+      - name: Cache tmux
+        id: tmux-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/tmux-install
+          key: tmux-${{ env.TMUX_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Build tmux
+        if: steps.tmux-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/tmux/tmux/releases/download/${TMUX_VERSION}/tmux-${TMUX_VERSION}.tar.gz" | tar xz
+          cd "tmux-${TMUX_VERSION}"
+          ./configure --prefix="$HOME/tmux-install"
+          make -j"$(nproc)"
+          make install
+      - name: Add tmux to PATH
+        run: |
+          echo "$HOME/tmux-install/bin" >> "$GITHUB_PATH"
+          "$HOME/tmux-install/bin/tmux" -V
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Check go.mod is tidy
+        run: go mod tidy -diff
+      - name: Vet
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 GOOS=darwin go vet ./...
+      - name: Test
+        run: GORACE=atexit_sleep_ms=0 go test -race ./...
+      - name: Build
+        run: |
+          CGO_ENABLED=0 go build ./cmd/telepane
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/telepane
+
+  # macOS runners cost ten times the minutes on a private repository, so this
+  # job runs on main and on demand, not on every pull request push.
+  macos:
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install tmux
+        run: brew install tmux && tmux -V
+      - name: Test
+        run: GORACE=atexit_sleep_ms=0 go test -race ./...

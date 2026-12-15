@@ -1,0 +1,157 @@
+# Architecture
+
+telepane opens a tmux pane that runs on another machine inside a local terminal,
+and keeps a list of the panes on all your machines. Machines reach each other
+over Tailscale. tmux stays the thing that owns sessions on every machine.
+
+## Terms
+
+- **Host**: a machine running `telepane daemon` next to a tmux server.
+- **Pane**: a tmux pane on a host, named by its tmux pane id (`%12`).
+- **Viewer**: `telepane attach host:%12`, a process in a local terminal (usually a
+  local tmux pane) that shows one remote pane and forwards input to it.
+- **Frame**: the full visible state of a pane at one instant: one byte string per
+  row, plus cursor and input modes.
+
+## Why tmux is the screen model
+
+The remote tmux already holds an exact model of every pane. The daemon asks tmux
+for the pane's current rows (`capture-pane -e`) instead of running its own
+terminal emulator. What the viewer shows is therefore what you would see sitting
+at that machine, and there is no second emulator to keep correct.
+
+The server always sends the **latest** state. It never queues old output: when
+the link can take more, it captures the pane again and sends the difference from
+the last frame it sent. A burst of output on the remote cannot delay keystrokes.
+
+## Packages
+
+| Package | Role |
+|---|---|
+| `cmd/telepane` | Entry point. |
+| `internal/cli` | Cobra commands. Each command lives in its own file and calls `register` from `init`. |
+| `internal/config` | Config file, defaults, runtime and config paths. |
+| `internal/wire` | Protocol messages and framing. See `protocol.md`. |
+| `internal/tmuxctl` | Talks to tmux: one-shot commands, control-mode client, capture, input, sizing. |
+| `internal/frame` | Frame diffing and painting a frame onto a terminal. No tmux, no network. |
+| `internal/server` | Daemon side: listener, attach sessions, RPC. |
+| `internal/viewer` | Client side of attach: raw terminal, painting, input, reconnect. |
+| `internal/tailnet` | Tailscale peer discovery and caller identity. |
+| `internal/fleet` | Publishes this host's pane inventory, subscribes to peers, writes the local cache. |
+| `internal/service` | systemd user unit and launchd agent install. |
+| `internal/tmuxtest` | Test helper that starts an isolated tmux server. |
+
+Dependency direction: `wire` and `config` are leaves. `tmuxctl` and `frame` depend
+on `wire`. `server` depends on `tmuxctl`, `frame`, `wire`. `viewer` depends on
+`frame`, `wire`. Nothing depends on `cli` except `cmd/telepane`.
+
+## Attach, end to end
+
+1. The viewer connects to the remote daemon over TCP on the tailnet and sends
+   `Hello{kind: attach, pane, cols, rows}`.
+2. The daemon checks the caller (see Security), starts a control-mode client
+   attached to the session that contains the pane, and sizes the pane (see
+   Sizing).
+3. Whenever tmux reports output for the pane, the daemon captures a frame, diffs
+   it against the last frame it sent, and sends the changed rows.
+4. The viewer paints changed rows by absolute cursor addressing inside a
+   synchronized-output bracket, mirrors the remote pane's input modes onto its
+   own terminal, and acknowledges the frame.
+5. The viewer reads raw bytes from its terminal and sends them as `Input`. The
+   daemon injects them with `send-keys -H`.
+6. If the connection drops, the viewer reconnects and gets one full frame. There
+   is no other session state to resume.
+
+## tmux facts the design relies on
+
+All of these were checked against tmux 3.8a, by experiment and in its source.
+telepane requires tmux 3.8 or later on a host. The viewer side needs no tmux.
+
+1. **Output notifications are per session.** A control-mode client only receives
+   `%output` for panes in windows linked to the session it is attached to
+   (`control_write_output`). So each attach session runs its own control client,
+   attached to the pane's session with the `ignore-size` flag. `%output` is used
+   only as a "pane changed" signal; its payload is not interpreted.
+2. **Never stall tmux.** If every attached client is a control client that cannot
+   take more output, tmux stops reading from the pane and the program in it
+   blocks (`server_client_check_pane_buffer`). Therefore: the control client's
+   stdout must be drained continuously by a goroutine that never blocks on
+   anything else, and `refresh-client -A '%pane:off'` must never be used.
+3. **Capture one row per command.** Within one `capture-pane -e` command the SGR
+   state carries from one row to the next, so rows are not self-contained. A
+   frame is captured as one `capture-pane -p -e -N -t %P -S y -E y` per row, all
+   in a single control-mode request (`cmd ; cmd ; ...`), plus one
+   `display-message -p` for cursor and modes. tmux runs the whole request without
+   returning to its event loop, so the frame is consistent. This costs about 3 ms
+   for 232x71. Each row then starts from default attributes.
+4. **Rows are faithful.** `capture-pane -e` keeps 24-bit colour, underline styles
+   and colours, strikethrough and OSC 8 hyperlinks. Cells past the last used cell
+   are not emitted; the painter clears to end of line.
+5. **Input is byte-transparent.** `send-keys -t %P -H <hex>...` writes exactly
+   those bytes to the pane, including escape sequences, NUL and UTF-8, also when
+   the pane has extended keys on. 4096 bytes per command works; use chunks of at
+   most 1024.
+6. **Modes are readable.** `#{pane_private_modes}` lists the DEC private modes the
+   program has set (1, 6, 7, 12, 25, 1000, 1002, 1003, 1004, 1005, 1006, 2004,
+   2026, 2031). `#{pane_key_mode}` is `VT10x`, `Ext 1` or `Ext 2`. Also
+   `#{keypad_flag}`, `#{alternate_on}`, `#{cursor_x}`, `#{cursor_y}`,
+   `#{cursor_flag}`, `#{cursor_shape}`, `#{cursor_blinking}`,
+   `#{synchronized_output_flag}`.
+7. **Synchronized output marks frame boundaries.** While
+   `#{synchronized_output_flag}` is 1 the program is mid-redraw; skip that capture
+   and wait for the next output (with a timeout so a stuck flag cannot freeze the
+   viewer).
+
+## Sizing
+
+The viewer's terminal size decides the size of the remote pane while it is the
+most recent place the user typed.
+
+- A control-mode client's own size is ignored whenever a regular client is
+  attached and was the last to type (`window-size latest`), and control clients
+  never become "latest". So sizing does not go through the control client.
+- To size pane P to `cols x rows`: if P's window has other panes, zoom P
+  (`resize-pane -Z`); then `resize-window -t @W -x cols -y rows`. This sets
+  `window-size manual` on that window.
+- To release: `set-option -wu -t @W window-size` (tmux recomputes the automatic
+  size at once), unzoom if telepane zoomed, then `select-layout` with the layout
+  string saved before pinning. Without the saved layout the other panes come back
+  with different sizes.
+- The saved state is also stored in the window option `@telepane_pin` so a daemon
+  that restarts can release windows a dead daemon left pinned.
+- If a regular client on the host types after the viewer last sent input, the
+  daemon releases the window; the viewer then shows the pane at whatever size it
+  has, cropped or padded. The next viewer input pins it again.
+
+## Fleet
+
+Each daemon polls `tmux list-panes -a` (cheap, no control client, so it does not
+count as an attached client) and publishes an `Inventory` to subscribers. It
+subscribes to every peer and writes what it receives under the runtime dir:
+
+    <runtime>/hosts/<host>.json          latest inventory and link status
+    <runtime>/mirror/<host>/<name>/...   files mirrored from that host
+
+Other tools read these files and watch them for changes. `telepane ls` reads them
+too. The mirror carries small state files of other tools (for example the
+per-pane JSON that tmux-agents hooks write) without telepane knowing their
+format.
+
+## Security
+
+The daemon listens on the host's tailnet address only. For every connection it
+asks Tailscale who the caller is and accepts only nodes owned by the same
+Tailscale user (or users listed in the config). Tailscale provides encryption.
+A listener on loopback with identity checks off exists for tests only and
+refuses non-loopback addresses.
+
+## Milestones
+
+1. Contracts, tmux control client, frame diff and painter, fleet inventory, CLI
+   and service scaffolding.
+2. Attach end to end over TCP for one pane: frames, input, modes, sizing,
+   reconnect. End-to-end tests and a latency benchmark over a simulated bad link.
+3. Scrollback sync for programs that use the main screen, clipboard, notification
+   routing, image paste, `new --host`, `open`.
+4. tmux-agents integration: host badge and remote rows in the sidebar.
+5. If the benchmark calls for it: QUIC transport, local echo prediction.
