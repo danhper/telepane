@@ -16,6 +16,12 @@ links that are not perfect:
 - The remote tmux is the screen model, so what you see is what you would see at
   that machine. Any program that works in tmux works here.
 
+Measured over simulated links, with a remote program streaming output: on a
+lossy 120 ms link the echo of a keystroke takes a median of 168 ms through
+telepane and 1.4 s through a plain byte stream; on a 512 kbit/s link, 92 ms
+against more than 3 s. On a quiet screen telepane costs a few milliseconds more
+than a byte stream. See [`docs/benchmark.md`](docs/benchmark.md).
+
 Status: early. It has end-to-end tests but little real-world use yet.
 
 ## Requirements
