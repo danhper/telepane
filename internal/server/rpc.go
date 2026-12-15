@@ -16,10 +16,7 @@ import (
 // defaultSession is where new windows go when the tmux server has no session.
 const defaultSession = "telepane"
 
-var (
-	envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	paneIDRE  = regexp.MustCompile(`^%[0-9]+$`)
-)
+var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // serveRPC answers requests until the connection ends. Requests are handled
 // one at a time, in order.
