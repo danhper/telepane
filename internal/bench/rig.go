@@ -26,6 +26,21 @@ type Config struct {
 	Rate     int // bytes per second of the stream scenario
 	Timeout  time.Duration
 	Log      io.Writer
+	// FrameRate is the bytes per second of the frames scenario, which must
+	// repaint faster than telepane sends frames. FrameTime is how long that
+	// scenario counts paints; zero skips it.
+	FrameRate int
+	FrameTime time.Duration
+	// NoBaseline measures the telepane path only.
+	NoBaseline bool
+}
+
+// kinds are the paths to measure.
+func (c Config) kinds() []Kind {
+	if c.NoBaseline {
+		return []Kind{Telepane}
+	}
+	return []Kind{Telepane, Baseline}
 }
 
 // tmux is an isolated tmux server on its own socket. Nothing in this package
@@ -237,16 +252,21 @@ func (r *Rig) logf(format string, a ...any) {
 
 // measure types warm-up tokens, then n measured ones.
 func (r *Rig) measure(inst *instance, ty *Typist, letter byte, n int) (PathResult, error) {
+	return measureTyping(inst.client, ty, letter, r.cfg.Warmup, n, r.cfg.Timeout)
+}
+
+// measureTyping types warmup tokens into c, then n measured ones.
+func measureTyping(c *Client, ty *Typist, letter byte, warmup, n int, timeout time.Duration) (PathResult, error) {
 	var res PathResult
 	cnt := 0
 	next := func() string { cnt++; return Token(letter, cnt) }
-	for range r.cfg.Warmup {
-		if _, _, err := ty.Sample(inst.client, next(), r.cfg.Timeout); err != nil {
+	for range warmup {
+		if _, _, err := ty.Sample(c, next(), timeout); err != nil {
 			return res, err
 		}
 	}
 	for range n {
-		lat, ok, err := ty.Sample(inst.client, next(), r.cfg.Timeout)
+		lat, ok, err := ty.Sample(c, next(), timeout)
 		if err != nil {
 			return res, err
 		}
@@ -306,7 +326,7 @@ func RunProfile(ctx context.Context, cfg Config, p Profile) (*ProfileResult, err
 		rate int
 	}{{"quiet", 0}, {"stream", cfg.Rate}} {
 		s := Scenario{Name: sc.name, RateBytes: sc.rate}
-		for _, k := range []Kind{Telepane, Baseline} {
+		for _, k := range cfg.kinds() {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -338,7 +358,7 @@ func RunProfile(ctx context.Context, cfg Config, p Profile) (*ProfileResult, err
 
 	cu := Scenario{Name: "catch-up", RateBytes: cfg.Rate}
 	for range cfg.Reps {
-		for _, k := range []Kind{Telepane, Baseline} {
+		for _, k := range cfg.kinds() {
 			ms, err := r.catchUp(k)
 			if err != nil {
 				return nil, fmt.Errorf("catch-up/%s: %w", k, err)
@@ -352,5 +372,107 @@ func RunProfile(ctx context.Context, cfg Config, p Profile) (*ProfileResult, err
 		}
 	}
 	res.Scenarios = append(res.Scenarios, cu)
+
+	if cfg.FrameTime > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if res.Frames, err = r.frames(); err != nil {
+			return nil, fmt.Errorf("frames: %w", err)
+		}
+		f := res.Frames
+		r.logf("[%s] frames: %.0f paints/s of %.0f repaints/s, tmux cpu %.1f%% (%.1f%% without a viewer), daemon cpu %.1f%%, %.0f kbit/s",
+			p.Name, f.FPS, f.SourceFPS, f.TmuxCPUPct, f.TmuxIdleCPUPct, f.DaemonCPUPct, f.WireKbit)
+	}
+	return res, nil
+}
+
+// sourceRate runs the load program on its own in a pty and returns how many
+// repaints per second it makes at rate.
+func (r *Rig) sourceRate(rate int) (float64, error) {
+	cmd := exec.Command(r.cfg.Load, "-rate", strconv.Itoa(rate))
+	cmd.Env = append(cleanEnv(), "TERM=xterm-256color")
+	c, err := StartClient(cmd)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	time.Sleep(500 * time.Millisecond)
+	p0, t0 := c.Paints(), time.Now()
+	time.Sleep(2 * time.Second)
+	return float64(c.Paints()-p0) / time.Since(t0).Seconds(), nil
+}
+
+// usage is a reading of every counter the frames scenario compares.
+type usage struct {
+	at             time.Time
+	paints         int64
+	tmux, daemon   time.Duration
+	wire           uint64
+	tmuxOK, wireOK bool
+	daemonOK       bool
+}
+
+func (r *Rig) usage(c *Client, tmuxPID int) usage {
+	u := usage{at: time.Now()}
+	if c != nil {
+		u.paints = c.Paints()
+	}
+	u.tmux, u.tmuxOK = procCPU(tmuxPID)
+	u.daemon, u.daemonOK = procCPU(r.daemon.Process.Pid)
+	u.wire, u.wireOK = loopbackBytes()
+	return u
+}
+
+// cpuPct is the share of one core used between two readings, or -1.
+func cpuPct(a, b time.Duration, ok bool, secs float64) float64 {
+	if !ok || secs <= 0 {
+		return -1
+	}
+	return 100 * (b - a).Seconds() / secs
+}
+
+// frames attaches the viewer to a pane that repaints faster than any frame
+// rate and counts the viewer's paints, the CPU time of the tmux server and the
+// daemon, and the bytes on the link. It then measures the tmux server again
+// with the viewer gone, which is what parsing the load program's output costs
+// on its own.
+func (r *Rig) frames() (*FrameResult, error) {
+	res := &FrameResult{RateBytes: r.cfg.FrameRate, WireKbit: -1}
+	var err error
+	if res.SourceFPS, err = r.sourceRate(r.cfg.FrameRate); err != nil {
+		return nil, err
+	}
+	inst, err := r.open(Telepane, r.cfg.FrameRate)
+	if err != nil {
+		return nil, err
+	}
+	defer inst.close()
+	pid, err := r.tp.run("display-message", "-p", "#{pid}")
+	if err != nil {
+		return nil, err
+	}
+	tmuxPID, _ := strconv.Atoi(pid)
+
+	time.Sleep(3 * time.Second)
+	a := r.usage(inst.client, tmuxPID)
+	time.Sleep(r.cfg.FrameTime)
+	b := r.usage(inst.client, tmuxPID)
+	secs := b.at.Sub(a.at).Seconds()
+	res.Seconds = secs
+	res.FPS = float64(b.paints-a.paints) / secs
+	res.TmuxCPUPct = cpuPct(a.tmux, b.tmux, a.tmuxOK && b.tmuxOK, secs)
+	res.DaemonCPUPct = cpuPct(a.daemon, b.daemon, a.daemonOK && b.daemonOK, secs)
+	if a.wireOK && b.wireOK {
+		res.WireKbit = float64(b.wire-a.wire) * 8 / 1000 / secs
+	}
+
+	inst.client.Close()
+	inst.client = nil
+	time.Sleep(time.Second)
+	c := r.usage(nil, tmuxPID)
+	time.Sleep(3 * time.Second)
+	d := r.usage(nil, tmuxPID)
+	res.TmuxIdleCPUPct = cpuPct(c.tmux, d.tmux, c.tmuxOK && d.tmuxOK, d.at.Sub(c.at).Seconds())
 	return res, nil
 }

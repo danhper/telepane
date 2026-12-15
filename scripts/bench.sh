@@ -4,26 +4,30 @@
 # private network namespace (unshare -Urn), with netem on its loopback device,
 # so nothing outside it is affected. Needs unshare, tc, ip, ping and tmux.
 #
-#   scripts/bench.sh [--quick] [--out FILE] [--profiles a,b,c] [--samples N]
+#   scripts/bench.sh [--quick] [--out FILE] [--profiles a,b,c] [--samples N] [--jobs N]
 #
-# --quick runs two profiles with few samples. The table goes to stdout and to
-# --out (default bench-results.md in the working directory; do not commit it).
+# --quick runs two profiles with few samples. --jobs runs that many profiles at
+# a time, each in its own namespace; use it only with cores to spare, since the
+# measured paths share the machine. The table goes to stdout and to --out
+# (default bench-results.md in the working directory; do not commit it).
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
-quick=0; out=bench-results.md; profiles=lan,good,typical,poor,poor-slow,slow; samples=100; warmup=10; reps=3
+all=lan,good,thin,typical,poor,poor-slow,slow
+quick=0; out=bench-results.md; profiles=$all; samples=100; warmup=10; reps=3; jobs=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --quick) quick=1 ;;
     --out) out="$2"; shift ;;
     --profiles) profiles="$2"; shift ;;
     --samples) samples="$2"; shift ;;
+    --jobs) jobs="$2"; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift
 done
 if [ "$quick" = 1 ]; then
-  [ "$profiles" = lan,good,typical,poor,poor-slow,slow ] && profiles=lan,poor-slow
+  [ "$profiles" = "$all" ] && profiles=lan,poor-slow
   samples=15; warmup=4; reps=1
 fi
 
@@ -50,10 +54,10 @@ go build -o "$work/telepane" ./cmd/telepane || exit 1
 go build -o "$work/bench" ./internal/bench/cmd/bench || exit 1
 go build -o "$work/benchload" ./internal/bench/cmd/benchload || exit 1
 
-start=$(date +%s)
-files=()
-for p in ${profiles//,/ }; do
-  netem=$("$work/bench" netem "$p") || exit 1
+# run_profile runs one link profile in its own network namespace.
+run_profile() {
+  p=$1
+  netem=$("$work/bench" netem "$p") || return 1
   mkdir -p "$work/$p"
   # A 1500 byte MTU, as on a real link; loopback's 64 kB packets would make the
   # rate limits and queue limits meaningless.
@@ -62,8 +66,17 @@ for p in ${profiles//,/ }; do
   echo "== profile $p (netem: ${netem:-none})" >&2
   if ! unshare -Urn sh -c "$shape && exec \"$work/bench\" run -profile $p -telepane \"$work/telepane\" -load \"$work/benchload\" -dir \"$work/$p\" -json \"$work/$p.json\" -samples $samples -warmup $warmup -reps $reps" ; then
     echo "bench: profile $p failed" >&2
-    exit 1
+    return 1
   fi
+}
+export -f run_profile
+export work samples warmup reps
+
+start=$(date +%s)
+# xargs exits with 123 when any profile failed.
+printf '%s\n' ${profiles//,/ } | xargs -P "$jobs" -I{} bash -c 'run_profile {}' || exit 1
+files=()
+for p in ${profiles//,/ }; do
   files+=("$work/$p.json")
 done
 "$work/bench" report -out "$out" "${files[@]}"

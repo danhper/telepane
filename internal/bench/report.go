@@ -28,6 +28,25 @@ type Scenario struct {
 	RateBytes int        `json:"rate_bytes,omitempty"`
 }
 
+// FrameResult is what the frames scenario measured: the viewer attached to a
+// pane that repaints faster than telepane sends frames. CPU values are a share
+// of one core in percent, and -1 where they could not be read.
+type FrameResult struct {
+	RateBytes int     `json:"rate_bytes"`
+	Seconds   float64 `json:"seconds"`
+	// SourceFPS is how often the load program repaints, FPS how often the
+	// viewer paints.
+	SourceFPS float64 `json:"source_fps"`
+	FPS       float64 `json:"fps"`
+	// TmuxCPUPct is the remote tmux server with the viewer attached,
+	// TmuxIdleCPUPct the same server and load with no viewer.
+	TmuxCPUPct     float64 `json:"tmux_cpu_pct"`
+	TmuxIdleCPUPct float64 `json:"tmux_idle_cpu_pct"`
+	DaemonCPUPct   float64 `json:"daemon_cpu_pct"`
+	// WireKbit is the traffic in both directions, with TCP/IP headers.
+	WireKbit float64 `json:"wire_kbit"`
+}
+
 // ProfileResult is everything measured on one link profile.
 type ProfileResult struct {
 	Profile    string     `json:"profile"`
@@ -41,6 +60,8 @@ type ProfileResult struct {
 	PaneSize   string     `json:"pane_size"`
 	Interkey   string     `json:"interkey"`
 	CatchUpRun int        `json:"catch_up_reps"`
+	// Frames is nil when the frames scenario did not run.
+	Frames *FrameResult `json:"frames,omitempty"`
 }
 
 // Quantile returns the q-quantile (nearest rank) over all samples, counting a
@@ -142,4 +163,42 @@ func WriteTable(w io.Writer, results []ProfileResult, date string) {
 		fmt.Fprintf(w, " %s: %s;", p.Profile, n)
 	}
 	fmt.Fprintln(w)
+	writeFrames(w, results)
+}
+
+func fmtPct(v float64) string {
+	if v < 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.1f", v)
+}
+
+// writeFrames renders the frames scenario of the profiles that ran it.
+func writeFrames(w io.Writer, results []ProfileResult) {
+	var first *FrameResult
+	for _, p := range results {
+		if p.Frames != nil {
+			first = p.Frames
+			break
+		}
+	}
+	if first == nil {
+		return
+	}
+	fmt.Fprintf(w, "\n| profile | ping RTT ms | load repaints/s | viewer paints/s | tmux CPU %% | tmux CPU %% without viewer | daemon CPU %% | link kbit/s |\n")
+	fmt.Fprintf(w, "|---|---|---|---|---|---|---|---|\n")
+	for _, p := range results {
+		f := p.Frames
+		if f == nil {
+			continue
+		}
+		kbit := "-"
+		if f.WireKbit >= 0 {
+			kbit = fmt.Sprintf("%.0f", f.WireKbit)
+		}
+		fmt.Fprintf(w, "| %s | %.1f | %.0f | %.0f | %s | %s | %s | %s |\n", p.Profile, p.PingAvgMs,
+			f.SourceFPS, f.FPS, fmtPct(f.TmuxCPUPct), fmtPct(f.TmuxIdleCPUPct), fmtPct(f.DaemonCPUPct), kbit)
+	}
+	fmt.Fprintf(w, "\nFrames: the load program repaints at %d kB/s, faster than telepane sends frames, and the viewer's paints are counted for %.0f s. CPU is a share of one core: the remote tmux server with the viewer attached and with the same load but no viewer, and the telepane daemon. Link traffic is both directions with TCP/IP headers.\n",
+		first.RateBytes/1000, first.Seconds)
 }

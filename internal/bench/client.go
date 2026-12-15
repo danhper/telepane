@@ -21,6 +21,10 @@ const (
 	Rows = 30
 )
 
+// syncBegin opens every paint of `telepane attach`, and every repaint of the
+// load program, so counting it counts paints.
+const syncBegin = "\x1b[?2026h"
+
 type chunk struct {
 	at   time.Time
 	text []byte // filtered, never empty
@@ -37,6 +41,7 @@ type Client struct {
 	pending []chunk
 	wake    chan struct{}
 	bytes   atomic.Int64
+	paints  atomic.Int64
 	done    chan struct{}
 }
 
@@ -55,11 +60,17 @@ func (c *Client) read() {
 	defer close(c.done)
 	var f Filter
 	buf := make([]byte, 64<<10)
+	// tail holds the end of the previous read, where a syncBegin that the read
+	// boundary split would start.
+	var tail []byte
 	for {
 		n, err := c.pty.Read(buf)
 		if n > 0 {
 			at := time.Now()
 			c.bytes.Add(int64(n))
+			tail = append(tail, buf[:n]...)
+			c.paints.Add(int64(bytes.Count(tail, []byte(syncBegin))))
+			tail = append(tail[:0], tail[max(len(tail)-len(syncBegin)+1, 0):]...)
 			if text := f.Append(nil, buf[:n]); len(text) > 0 {
 				c.mu.Lock()
 				c.pending = append(c.pending, chunk{at, text})
@@ -92,6 +103,9 @@ func (c *Client) Ready(timeout time.Duration) error {
 	}
 	return errors.New("client was not ready in time")
 }
+
+// Paints is the number of paints seen so far: synchronized updates begun.
+func (c *Client) Paints() int64 { return c.paints.Load() }
 
 // Drain discards everything received so far.
 func (c *Client) Drain() {
