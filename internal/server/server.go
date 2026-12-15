@@ -71,7 +71,8 @@ type Server struct {
 	addrMu sync.Mutex
 	addr   net.Addr
 
-	pub *fleet.Publisher
+	pub  *fleet.Publisher
+	pins *Pins
 
 	lim limiter
 
@@ -184,6 +185,16 @@ func (s *Server) Run(ctx context.Context) error {
 	} else if released > 0 {
 		s.log.Info("released stale window pins", "count", released)
 	}
+	s.pins = NewPins(PinsOptions{Runner: s.o.Target, Owner: s.owner, Logger: s.log})
+	// Runs after every handler has been waited for: whatever sessions could
+	// not restore themselves is restored here.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), shutdownWait)
+		defer cancel()
+		if err := s.pins.Close(cctx); err != nil {
+			s.log.Warn("could not restore every pinned window", "err", err)
+		}
+	}()
 
 	s.pub = fleet.NewPublisher(fleet.PublisherOptions{
 		Host: s.host, Version: s.o.Version, Target: s.o.Target,
@@ -415,7 +426,7 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 	case wire.KindAttach:
 		err := serveAttach(ctx, c, hello, AttachOptions{
 			Target: s.o.Target, Host: s.host, Version: s.o.Version,
-			TmuxVersion: s.tmuxV, Owner: s.owner, Logger: s.log,
+			TmuxVersion: s.tmuxV, Owner: s.owner, Pins: s.pins, Logger: s.log,
 		})
 		if err != nil && ctx.Err() == nil {
 			log.Info("attach session ended", "err", err)

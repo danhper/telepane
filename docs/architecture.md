@@ -34,7 +34,7 @@ the last frame it sent. A burst of output on the remote cannot delay keystrokes.
 | `internal/wire` | Protocol messages and framing. See `protocol.md`. |
 | `internal/tmuxctl` | Talks to tmux: one-shot commands, control-mode client, capture, input, sizing. |
 | `internal/frame` | Frame diffing and painting a frame onto a terminal. No tmux, no network. |
-| `internal/server` | Daemon side: listener, attach sessions, RPC. |
+| `internal/server` | Daemon side: listener, attach sessions, pin registry, RPC. |
 | `internal/viewer` | Client side of attach: raw terminal, painting, input, reconnect. |
 | `internal/tailnet` | Tailscale peer discovery and caller identity. |
 | `internal/fleet` | Publishes this host's pane inventory, subscribes to peers, writes the local cache. |
@@ -58,7 +58,8 @@ on `wire`. `server` depends on `tmuxctl`, `frame`, `wire`. `viewer` depends on
    synchronized-output bracket, mirrors the remote pane's input modes onto its
    own terminal, and acknowledges the frame.
 5. The viewer reads raw bytes from its terminal and sends them as `Input`. The
-   daemon injects them with `send-keys -H`.
+   daemon injects them with `send-keys -H`, after leaving any mode the pane is
+   in (see Input).
 6. If the connection drops, the viewer reconnects and gets one full frame. There
    is no other session state to resume.
 
@@ -98,7 +99,17 @@ telepane requires tmux 3.8 or later on a host. The viewer side needs no tmux.
 5. **Input is byte-transparent.** `send-keys -t %P -H <hex>...` writes exactly
    those bytes to the pane, including escape sequences, NUL and UTF-8, also when
    the pane has extended keys on. 4096 bytes per command works; telepane sends
-   chunks of at most 512.
+   chunks of at most 512, at most ten per request line.
+8. **A stuck server blocks its clients' stdin.** A `tmux -C` client reads its
+   stdin only as fast as the server takes commands, and hands its stdin and
+   stdout to the server, which keeps duplicates. If the server stops, writes to
+   the pipe block once it is full (64 KiB), and killing the client neither
+   unblocks them nor ends its stdout. So requests are written by one writer
+   goroutine, `Run` waits only for the reply (bounded by its context), and a
+   client that leaves 1 MiB of requests unread is aborted by closing our ends of
+   both pipes. One-shot commands get the same treatment (`WaitDelay`).
+9. **`copy-mode -q`** leaves copy mode and every other mode (tree, view), and
+   does nothing when the pane is in none.
 6. **Modes are readable.** `#{pane_private_modes}` lists the DEC private modes the
    program has set (1, 6, 7, 12, 25, 1000, 1002, 1003, 1004, 1005, 1006, 2004,
    2026, 2031). `#{pane_key_mode}` is `VT10x`, `Ext 1` or `Ext 2`. Also
@@ -127,9 +138,68 @@ most recent place the user typed.
   with different sizes.
 - The saved state is also stored in the window option `@telepane_pin` so a daemon
   that restarts can release windows a dead daemon left pinned.
-- If a regular client on the host types after the viewer last sent input, the
-  daemon releases the window; the viewer then shows the pane at whatever size it
-  has, cropped or padded. The next viewer input pins it again.
+
+### The pin registry
+
+Leaving a window zoomed and manually sized is the worst thing telepane can do
+to a host, so pins are not owned by attach sessions. One registry per daemon
+(`server.Pins`) owns every pin; a session only holds its pane through it.
+
+- **No control client involved.** Pins and restores are one-shot tmux
+  commands, so a window is put back even when the session's control client is
+  gone (detached on the host, its session destroyed, killed by the service
+  manager). A pin is one invocation that writes `@telepane_pin` together with
+  the zoom and resize; a restore is one invocation too, so a pin that tmux runs
+  late cannot land in the middle of a restore.
+- **Level-triggered.** Sessions change what is wanted (engage, input, resize,
+  leave) and the registry drives tmux towards it. A window is restored to the
+  state saved before its first pin only when no holder wants it any more.
+- **Errors never drop a pin.** A pin that fails or times out counts as
+  possibly applied, and the window is restored right away with a fresh
+  context. A restore that fails is retried by the janitor with backoff. The
+  janitor also releases any window that carries this daemon's owner in
+  `@telepane_pin` but that no holder wants (a pin that ran after its timeout);
+  it looks for those every 30 s while it holds nothing.
+- **Backoff.** After a failed pin the holder waits (1 s, doubling to 30 s)
+  before its input may try again, so a pin that keeps failing does not zoom and
+  restore the window on every key.
+- **Moved panes.** The janitor looks every second at which window each held
+  pane is in. If a pinned pane moved (`break-pane`, `join-pane`), its old
+  window is restored and its new one pinned.
+- **Shutdown.** The registry is closed after the sessions: it restores every
+  window it still has. `SweepPins` at the next start remains the last line of
+  defence. The systemd unit uses `KillMode=mixed` so that a stop signals the
+  daemon alone first and it can do this before its children are killed;
+  launchd already signals only the job's process and kills the rest of its
+  process group after it exits.
+
+**Several holders of one window** (two viewers of one pane, a viewer that
+reconnected before its old session timed out, viewers of two panes of one
+window): the window is pinned for one holder at a time, the engaged holder that
+most recently attached or typed. Its pane is zoomed if needed and the window
+takes its size; the others show their pane at whatever size it has. Input from
+another holder takes the window (at that holder's size); a resize from a holder
+that does not have the window only records the size. A holder that leaves never
+undoes another's pin; when the one with the window leaves, the window goes to
+the next most recent engaged holder, and with none left it is restored.
+
+**Yielding to the desk.** When a regular client attached to any session the
+window is linked into (grouped sessions included) types after the last viewer
+input in that window, every holder of the window is disengaged and the window
+restored. The viewer then shows the pane at whatever size it has, cropped or
+padded. A resize only records the wanted size; the next viewer input pins the
+window again.
+
+## Input
+
+Each input request starts with `copy-mode -q -t %P`. While a pane is in a mode
+(copy mode, tree mode), `send-keys` feeds the mode's key table instead of the
+program: the viewer's keys would vanish or run copy-mode commands it cannot
+see, since frames show the program's screen. Doing it in the same request as
+the keys, rather than from the mode reported by the last capture, leaves no gap
+in which a mode entered since is missed. The input queue of a session is
+bounded (1 MiB); when it is full the session stops reading from the viewer, so a
+fast sender is slowed down instead of growing the daemon.
 
 ## Fleet
 

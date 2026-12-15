@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/danhper/telepane/internal/frame"
+	"github.com/danhper/telepane/internal/tmuxctl"
 	"github.com/danhper/telepane/internal/tmuxtest"
 	"github.com/danhper/telepane/internal/wire"
 )
@@ -67,6 +68,54 @@ type viewer struct {
 // handshake. When the server rejects the handshake the returned viewer is nil.
 func connect(t *testing.T, s *tmuxtest.Server, hello *wire.Hello) (*viewer, *wire.HelloAck, error) {
 	t.Helper()
+	return connectPins(t, s, hello, registry(t, s))
+}
+
+// testOwner is the owner of every pin the tests' registries make.
+const testOwner = "test-owner"
+
+var (
+	registriesMu sync.Mutex
+	registries   = map[*tmuxtest.Server]*Pins{}
+)
+
+// registry returns the pin registry shared by every session of the test on
+// s, as the daemon shares one between its sessions. It is closed, and must
+// leave nothing pinned, when the test ends.
+func registry(t *testing.T, s *tmuxtest.Server) *Pins {
+	t.Helper()
+	registriesMu.Lock()
+	defer registriesMu.Unlock()
+	if p := registries[s]; p != nil {
+		return p
+	}
+	p := newRegistry(t, s.Target)
+	registries[s] = p
+	t.Cleanup(func() {
+		registriesMu.Lock()
+		delete(registries, s)
+		registriesMu.Unlock()
+	})
+	return p
+}
+
+// newRegistry makes a registry on r that is closed when the test ends.
+func newRegistry(t *testing.T, r tmuxctl.Runner) *Pins {
+	t.Helper()
+	p := NewPins(PinsOptions{Runner: r, Owner: testOwner})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), tmuxtest.Timeout)
+		defer cancel()
+		if err := p.Close(ctx); err != nil {
+			t.Errorf("closing the pin registry: %v", err)
+		}
+	})
+	return p
+}
+
+// connectPins is connect with a given pin registry.
+func connectPins(t *testing.T, s *tmuxtest.Server, hello *wire.Hello, pins *Pins) (*viewer, *wire.HelloAck, error) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +139,7 @@ func connect(t *testing.T, s *tmuxtest.Server, hello *wire.Hello) (*viewer, *wir
 			return
 		}
 		err = ServeAttach(ctx, c, h, AttachOptions{
-			Target: s.Target, Host: "testhost", Version: "test", TmuxVersion: "x", Owner: "test-owner",
+			Target: s.Target, Host: "testhost", Version: "test", TmuxVersion: "x", Owner: testOwner, Pins: pins,
 		})
 		c.Close()
 		_ = nc.Close()
@@ -116,6 +165,7 @@ func connect(t *testing.T, s *tmuxtest.Server, hello *wire.Hello) (*viewer, *wir
 		return nil, ack, err
 	}
 	v.ack = ack
+	openViewers.Add(1)
 	t.Cleanup(func() { _ = v.close() })
 	go v.readLoop()
 	return v, ack, nil
@@ -180,6 +230,8 @@ func (v *viewer) close() error {
 		case v.srvErr = <-v.srvDone:
 		case <-time.After(tmuxtest.Timeout):
 			v.t.Error("ServeAttach did not return after the viewer closed")
+			buf := make([]byte, 1<<20)
+			v.t.Logf("goroutines:\n%s", buf[:runtime.Stack(buf, true)])
 			v.srvErr = errors.New("ServeAttach did not return")
 		}
 		v.cancel()
@@ -189,18 +241,23 @@ func (v *viewer) close() error {
 			v.t.Errorf("client saw a bad frame sequence: %v", v.badErr)
 		}
 		v.mu.Unlock()
+		openViewers.Add(-1)
 		waitNoReadLoop(v.t)
 	})
 	return v.srvErr
 }
 
-// waitNoReadLoop checks that no session reader goroutine outlives its session.
+// openViewers counts the viewers of the running test that are not closed.
+var openViewers atomic.Int32
+
+// waitNoReadLoop checks that no session reader goroutine outlives its session:
+// there are no more of them than open viewers.
 func waitNoReadLoop(t *testing.T) {
 	t.Helper()
 	tmuxtest.Eventually(t, "session reader goroutines to stop", func() bool {
 		buf := make([]byte, 1<<20)
 		buf = buf[:runtime.Stack(buf, true)]
-		return !bytes.Contains(buf, []byte("(*session).readLoop"))
+		return bytes.Count(buf, []byte("(*session).readLoop")) <= int(openViewers.Load())
 	})
 }
 
@@ -661,7 +718,7 @@ func TestSynchronizedOutput(t *testing.T) {
 }
 
 func TestYieldToDesk(t *testing.T) {
-	setTiming(t, &yieldInterval, 50*time.Millisecond)
+	setTiming(t, &pinCheckInterval, 50*time.Millisecond)
 	s := tmuxtest.Start(t)
 	pane := s.NewSession("desk", 100, 30, "exec sh")
 	desk := s.AttachClient("desk", 100, 31)

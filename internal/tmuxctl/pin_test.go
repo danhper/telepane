@@ -2,6 +2,7 @@ package tmuxctl_test
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,6 +45,21 @@ var layoutCases = []layoutCase{
 	}},
 }
 
+// pin pins pane the way the server's registry does: read the window, save its
+// state, apply.
+func pin(t *testing.T, s *tmuxtest.Server, pane string, cols, rows int, owner string) tmuxctl.PinState {
+	t.Helper()
+	w, err := tmuxctl.ReadWindow(ctxT(t), s.Target, pane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := w.State(owner)
+	if err := tmuxctl.ApplyPin(ctxT(t), s.Target, w, st, pane, cols, rows); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
 func TestPinResizeUnpin(t *testing.T) {
 	for _, withClient := range []bool{true, false} {
 		for _, lc := range layoutCases {
@@ -71,29 +87,24 @@ func TestPinResizeUnpin(t *testing.T) {
 				}
 				before := windowState(s, window)
 
-				c := attach(t, s, "desk")
-				pin, err := c.Pin(ctxT(t), target, 57, 17, "owner-1")
-				if err != nil {
-					t.Fatal(err)
-				}
+				st := pin(t, s, target, 57, 17, "owner-1")
 				size := func() string { return s.Display(target, "#{pane_width}x#{pane_height}") }
 				if got := size(); got != "57x17" {
-					t.Fatalf("after Pin: %s", got)
+					t.Fatalf("after pin: %s", got)
 				}
 				if got := s.Display(window, "#{@telepane_pin}"); !strings.Contains(got, "owner-1") {
 					t.Fatalf("pin option = %q", got)
 				}
-				if err := c.Resize(ctxT(t), pin, 70, 20); err != nil {
-					t.Fatal(err)
-				}
+				// A resize is a pin of a window that is pinned already.
+				pin(t, s, target, 70, 20, "owner-1")
 				if got := size(); got != "70x20" {
-					t.Fatalf("after Resize: %s", got)
+					t.Fatalf("after resize: %s", got)
 				}
-				if err := c.Unpin(ctxT(t), pin); err != nil {
+				if err := tmuxctl.ReleasePin(ctxT(t), s.Target, st); err != nil {
 					t.Fatal(err)
 				}
 				if got := windowState(s, window); got != before {
-					t.Fatalf("state after Unpin differs\nbefore:\n%s\nafter:\n%s", before, got)
+					t.Fatalf("state after release differs\nbefore:\n%s\nafter:\n%s", before, got)
 				}
 				if got := s.Display(window, "#{@telepane_pin}"); got != "" {
 					t.Fatalf("pin option left behind: %q", got)
@@ -105,9 +116,39 @@ func TestPinResizeUnpin(t *testing.T) {
 
 func TestPinMissingPane(t *testing.T) {
 	s := tmuxtest.Start(t)
-	c := attach(t, s, "main")
-	if _, err := c.Pin(ctxT(t), "%999", 80, 24, "o"); !errors.Is(err, tmuxctl.ErrNoPane) {
-		t.Fatalf("Pin = %v, want ErrNoPane", err)
+	if _, err := tmuxctl.ReadWindow(ctxT(t), s.Target, "%999"); !errors.Is(err, tmuxctl.ErrNoPane) {
+		t.Fatalf("ReadWindow = %v, want ErrNoPane", err)
+	}
+}
+
+func TestReleaseGoneWindow(t *testing.T) {
+	s := tmuxtest.Start(t)
+	pane := s.NewWindow("sleep 600")
+	st := pin(t, s, pane, 40, 10, "o")
+	s.Run("kill-window", "-t", st.Window)
+	if err := tmuxctl.ReleasePin(ctxT(t), s.Target, st); err != nil {
+		t.Fatalf("releasing a window that is gone: %v", err)
+	}
+}
+
+func TestReleaseWithStaleLayout(t *testing.T) {
+	s := tmuxtest.Start(t)
+	first := s.NewSession("desk", 100, 30, "sleep 600")
+	other := s.Run("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", first, "sleep 600")
+	st := pin(t, s, first, 40, 10, "o")
+	// The saved layout no longer fits and the saved active pane is gone; the
+	// rest of the restore must still happen.
+	s.Run("kill-pane", "-t", other)
+	s.Run("split-window", "-d", "-t", first, "sleep 600")
+	s.Run("split-window", "-d", "-t", first, "sleep 600")
+	if err := tmuxctl.ReleasePin(ctxT(t), s.Target, st); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Display(first, "#{@telepane_pin}|#{window_zoomed_flag}"); got != "|0" {
+		t.Fatalf("after release: %s", got)
+	}
+	if opt, _ := s.TryRun("show-options", "-wqv", "-t", first, "window-size"); opt != "" {
+		t.Fatalf("window-size still set: %q", opt)
 	}
 }
 
@@ -117,19 +158,13 @@ func TestPinTwiceKeepsOriginalState(t *testing.T) {
 	s.Run("split-window", "-d", "-h", "-b", "-l", "20", "-t", first, "sleep 600")
 	window := s.Display(first, "#{window_id}")
 	before := windowState(s, window)
-	c := attach(t, s, "desk")
-	if _, err := c.Pin(ctxT(t), first, 50, 15, "old"); err != nil {
-		t.Fatal(err)
-	}
+	pin(t, s, first, 50, 15, "old")
 	// A restarted daemon pins again without having unpinned.
-	pin, err := c.Pin(ctxT(t), first, 60, 16, "new")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := pin(t, s, first, 60, 16, "new")
 	if got := s.Display(first, "#{pane_width}x#{pane_height}"); got != "60x16" {
 		t.Fatalf("size = %s", got)
 	}
-	if err := c.Unpin(ctxT(t), pin); err != nil {
+	if err := tmuxctl.ReleasePin(ctxT(t), s.Target, st); err != nil {
 		t.Fatal(err)
 	}
 	if got := windowState(s, window); got != before {
@@ -142,16 +177,11 @@ func TestSweepPins(t *testing.T) {
 	a := s.NewSession("a", 100, 30, "sleep 600")
 	s.Run("split-window", "-d", "-h", "-b", "-l", "20", "-t", a, "sleep 600")
 	b := s.NewSession("b", 100, 30, "sleep 600")
-	wa, wb := s.Display(a, "#{window_id}"), s.Display(b, "#{window_id}")
+	wa := s.Display(a, "#{window_id}")
 	beforeA := windowState(s, wa)
 
-	ca, cb := attach(t, s, "a"), attach(t, s, "b")
-	if _, err := ca.Pin(ctxT(t), a, 50, 15, "dead-owner"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cb.Pin(ctxT(t), b, 40, 12, "live-owner"); err != nil {
-		t.Fatal(err)
-	}
+	pin(t, s, a, 50, 15, "dead-owner")
+	pin(t, s, b, 40, 12, "live-owner")
 	n, err := tmuxctl.SweepPins(ctxT(t), s.Target, func(owner string) bool { return owner == "live-owner" })
 	if err != nil || n != 1 {
 		t.Fatalf("SweepPins = %d, %v", n, err)
@@ -168,7 +198,33 @@ func TestSweepPins(t *testing.T) {
 	if n, err := tmuxctl.SweepPins(ctxT(t), s.Target, func(string) bool { return true }); err != nil || n != 0 {
 		t.Fatalf("second sweep = %d, %v", n, err)
 	}
-	_ = wb
+}
+
+func TestHostStateDeskActivity(t *testing.T) {
+	s := tmuxtest.Start(t)
+	pane := s.NewSession("work", 100, 30, "sleep 600")
+	window := s.Display(pane, "#{window_id}")
+	// The desk sits in a session grouped with the one that holds the pane.
+	s.Run("new-session", "-d", "-t", "work", "-s", "desk")
+	s.Run("new-session", "-d", "-s", "elsewhere", "sleep 600")
+	s.AttachClient("desk", 100, 31)
+	s.AttachClient("elsewhere", 100, 31)
+	attach(t, s, "work")
+
+	hs, err := tmuxctl.ReadHostState(ctxT(t), s.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs.PaneWindow[pane] != window {
+		t.Fatalf("pane %s is in %q, want %s", pane, hs.PaneWindow[pane], window)
+	}
+	want := []string{s.Display("work:", "#{session_id}"), s.Display("desk:", "#{session_id}")}
+	if got := hs.WindowSessions[window]; !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
+		t.Fatalf("window %s is linked into %v, want %v", window, got, want)
+	}
+	if hs.DeskActivity(window) == 0 {
+		t.Fatalf("no desk activity for %s: %+v", window, hs.Clients)
+	}
 }
 
 func TestSessionOf(t *testing.T) {

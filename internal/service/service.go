@@ -361,7 +361,9 @@ func renderUnit(binary, configPath, envPath string) string {
 	}
 	// A user unit cannot order itself after the system's network-online.target
 	// or tailscaled.service, so the daemon must tolerate Tailscale coming up
-	// late; Restart= covers the case where it gives up.
+	// late; Restart= covers the case where it gives up. KillMode=mixed sends
+	// the stop signal to the daemon alone, so that it can put pinned tmux
+	// windows back before its children are killed.
 	return fmt.Sprintf(`[Unit]
 Description=telepane daemon
 After=network.target
@@ -370,6 +372,7 @@ After=network.target
 ExecStart=%s
 %sRestart=on-failure
 RestartSec=5
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

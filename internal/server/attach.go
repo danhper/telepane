@@ -7,8 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,8 +28,6 @@ var (
 	// program is in the middle of a synchronized update.
 	syncRetry = 20 * time.Millisecond
 	syncMax   = 150 * time.Millisecond
-	// yieldInterval is how often the desk's clients are looked at.
-	yieldInterval = time.Second
 	// silenceTimeout ends a session whose viewer sent nothing for this long.
 	silenceTimeout = 15 * time.Second
 	// tmuxTimeout bounds every tmux call so a stuck tmux cannot hang a session.
@@ -49,6 +45,10 @@ const (
 	failureBackoff     = 100 * time.Millisecond
 )
 
+// maxQueuedInput bounds the input a session holds before it stops reading
+// from the viewer. It is a variable so that tests can shorten it.
+var maxQueuedInput = 1 << 20
+
 var paneIDRE = regexp.MustCompile(`^%[0-9]+$`)
 
 // AttachOptions is what an attach session needs from the daemon.
@@ -60,7 +60,10 @@ type AttachOptions struct {
 	TmuxVersion string
 	// Owner identifies this daemon instance in window pins, so that a later
 	// instance can release pins this one left behind.
-	Owner  string
+	Owner string
+	// Pins is the daemon's pin registry. When nil the session makes its own,
+	// which it closes when it ends.
+	Pins   *Pins
 	Logger *slog.Logger
 }
 
@@ -116,6 +119,16 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 	}
 	defer func() { _ = ctl.Close() }()
 
+	pins := o.Pins
+	if pins == nil {
+		pins = NewPins(PinsOptions{Runner: o.Target, Owner: o.Owner, Logger: log})
+		defer func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 4*tmuxTimeout)
+			defer cancel()
+			_ = pins.Close(cctx)
+		}()
+	}
+
 	if err := wire.Accept(conn, hello, ack); err != nil {
 		return err
 	}
@@ -127,11 +140,11 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 		o:         o,
 		log:       log.With("pane", p.Pane),
 		pane:      p.Pane,
-		sessionID: sessionID,
 		readOnly:  p.ReadOnly,
 		pacer:     newPacer(),
 		stop:      make(chan struct{}),
 		inWake:    make(chan struct{}, 1),
+		inRoom:    make(chan struct{}, 1),
 		sizeWake:  make(chan struct{}, 1),
 		ackWake:   make(chan struct{}, 1),
 		readErr:   make(chan error, 1),
@@ -141,7 +154,6 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 		fallback:  fallbackInterval,
 		syncRetry: syncRetry,
 		syncMax:   syncMax,
-		yieldEach: yieldInterval,
 		silence:   silenceTimeout,
 		tmuxTO:    tmuxTimeout,
 	}
@@ -149,15 +161,18 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 	s.timer.Stop()
 	s.outputCh = ctl.Output(p.Pane)
 	s.lastRecv.Store(time.Now().UnixNano())
-	s.touch()
 	defer close(s.stop)
-	// Unpin comes before the deferred ctl.Close and uses its own context: ctx
-	// may be cancelled already, and the window must still be put back.
-	defer s.release()
+
+	if !s.readOnly {
+		s.hold = pins.Hold(p.Pane)
+		// The registry restores the window with its own contexts and one-shot
+		// commands: ctx may be cancelled and the control client gone by now.
+		defer s.hold.Release()
+	}
 
 	go s.readLoop()
-	if !s.readOnly {
-		s.pinTo(p.Cols, p.Rows)
+	if s.hold != nil {
+		s.pinned(s.hold.Acquire(ctx, p.Cols, p.Rows))
 	}
 	return s.run()
 }
@@ -170,21 +185,22 @@ func (e *endSession) Error() string { return "session ended: " + e.text }
 // session is the state of one attach session. Everything except the fields in
 // the first block is owned by the goroutine that runs the frame loop.
 type session struct {
-	ctx       context.Context
-	conn      *wire.Conn
-	ctl       *tmuxctl.Control
-	o         AttachOptions
-	log       *slog.Logger
-	pane      string
-	sessionID string
-	readOnly  bool
+	ctx      context.Context
+	conn     *wire.Conn
+	ctl      *tmuxctl.Control
+	o        AttachOptions
+	log      *slog.Logger
+	pane     string
+	readOnly bool
 
-	settle, fallback, syncRetry, syncMax, yieldEach, silence, tmuxTO time.Duration
+	settle, fallback, syncRetry, syncMax, silence, tmuxTO time.Duration
 
 	// Written by the reader goroutine.
 	stop     chan struct{} // closed when ServeAttach returns
 	mu       sync.Mutex
 	inQueue  []wire.Input
+	inBytes  int
+	inRoom   chan struct{}
 	wantCols int
 	wantRows int
 	sizeNew  bool
@@ -197,11 +213,8 @@ type session struct {
 
 	// Frame loop state.
 	pacer      *pacer
-	pin        *tmuxctl.Pin
-	pinCols    int
-	pinRows    int
+	hold       *Holder // nil for a read-only session
 	pinNoticed bool
-	lastTouch  int64 // unix seconds of the viewer's last input or resize
 	delivered  uint64
 	nextID     uint64
 	last       *frame.State
@@ -243,10 +256,9 @@ func (s *session) readLoop() {
 			if s.readOnly {
 				continue
 			}
-			s.mu.Lock()
-			s.inQueue = append(s.inQueue, *m)
-			s.mu.Unlock()
-			wake(s.inWake)
+			if !s.queueInput(m) {
+				return
+			}
 		case *wire.Resize:
 			if s.readOnly || m.Cols < minAttachSize || m.Cols > maxAttachSize ||
 				m.Rows < minAttachSize || m.Rows > maxAttachSize {
@@ -273,6 +285,28 @@ func (s *session) readLoop() {
 	}
 }
 
+// queueInput adds m to the input queue, waiting while the queue is full so
+// that a viewer sending faster than tmux takes input is slowed down instead of
+// growing the daemon. It returns false when the session ended meanwhile.
+func (s *session) queueInput(m *wire.Input) bool {
+	for {
+		s.mu.Lock()
+		if len(s.inQueue) == 0 || s.inBytes+len(m.Data) <= maxQueuedInput {
+			s.inQueue = append(s.inQueue, *m)
+			s.inBytes += len(m.Data)
+			s.mu.Unlock()
+			wake(s.inWake)
+			return true
+		}
+		s.mu.Unlock()
+		select {
+		case <-s.inRoom:
+		case <-s.stop:
+			return false
+		}
+	}
+}
+
 func wake(c chan struct{}) {
 	select {
 	case c <- struct{}{}:
@@ -286,8 +320,6 @@ func (s *session) run() error {
 	defer s.timer.Stop()
 	fallback := time.NewTicker(s.fallback)
 	defer fallback.Stop()
-	yield := time.NewTicker(s.yieldEach)
-	defer yield.Stop()
 	silent := time.NewTicker(max(s.silence/5, time.Millisecond))
 	defer silent.Stop()
 
@@ -322,8 +354,6 @@ func (s *session) run() error {
 			}
 		case <-fallback.C:
 			s.trigger()
-		case <-yield.C:
-			err = s.checkYield()
 		case <-silent.C:
 			if idle := time.Since(time.Unix(0, s.lastRecv.Load())); idle > s.silence {
 				return fmt.Errorf("attach: nothing received from the viewer for %v", idle.Round(time.Second))
@@ -382,9 +412,6 @@ func (s *session) controlGone() error {
 func (s *session) tmuxCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(s.ctx, s.tmuxTO)
 }
-
-// touch records that the viewer just did something.
-func (s *session) touch() { s.lastTouch = time.Now().Unix() }
 
 // trigger asks for a capture soon.
 func (s *session) trigger() {
@@ -512,8 +539,10 @@ func (s *session) deliverInput() error {
 	batch := make([]wire.Input, n)
 	copy(batch, s.inQueue[:n])
 	s.inQueue = s.inQueue[n:]
+	s.inBytes -= size
 	more := len(s.inQueue) > 0
 	s.mu.Unlock()
+	wake(s.inRoom)
 	if more {
 		wake(s.inWake)
 	}
@@ -521,8 +550,11 @@ func (s *session) deliverInput() error {
 		return nil
 	}
 
-	s.touch()
-	s.ensurePinned()
+	// Input is what takes the window back from the desk or from another
+	// viewer, so the pin is settled before the keys go in.
+	if s.hold != nil {
+		s.pinned(s.hold.Input(s.ctx))
+	}
 	data := make([]byte, 0, size)
 	for _, in := range batch {
 		data = append(data, in.Data...)
@@ -553,59 +585,21 @@ func (s *session) applySize() error {
 	cols, rows, fresh := s.wantCols, s.wantRows, s.sizeNew
 	s.sizeNew = false
 	s.mu.Unlock()
-	if !fresh || s.readOnly {
+	if !fresh || s.hold == nil {
 		return nil
 	}
-	s.touch()
-	if s.pin != nil && s.pinCols == cols && s.pinRows == rows {
-		return nil
-	}
-	if s.pin == nil {
-		s.pinTo(cols, rows)
-	} else {
-		ctx, cancel := s.tmuxCtx()
-		err := s.ctl.Resize(ctx, s.pin, cols, rows)
-		cancel()
-		if err != nil {
-			if s.ctx.Err() != nil {
-				return nil
-			}
-			if errors.Is(err, tmuxctl.ErrNoPane) || errors.Is(err, tmuxctl.ErrClosed) {
-				return err
-			}
-			s.log.Warn("resizing the pane failed", "err", err)
-			s.notice("could not resize the remote pane: " + err.Error())
-		} else {
-			s.pinCols, s.pinRows = cols, rows
-		}
-	}
-	s.trigger()
+	s.pinned(s.hold.Resize(s.ctx, cols, rows))
 	return nil
 }
 
-// ensurePinned pins the pane again after the session yielded to the desk.
-func (s *session) ensurePinned() {
-	if s.readOnly || s.pin != nil {
-		return
-	}
-	s.mu.Lock()
-	cols, rows := s.wantCols, s.wantRows
-	s.mu.Unlock()
-	s.pinTo(cols, rows)
-}
-
-// pinTo pins the pane to cols x rows. A failure is not fatal: the session
+// pinned reports the outcome of a pin. A failure is not fatal: the session
 // goes on with the pane at whatever size it has, and the viewer is told once.
-func (s *session) pinTo(cols, rows int) {
-	ctx, cancel := s.tmuxCtx()
-	pin, err := s.ctl.Pin(ctx, s.pane, cols, rows, s.o.Owner)
-	cancel()
+// Success asks for a frame at the new size.
+func (s *session) pinned(err error) {
 	if err != nil {
-		s.log.Warn("pinning the pane failed", "err", err)
 		s.notice("could not resize the remote pane: " + err.Error())
 		return
 	}
-	s.pin, s.pinCols, s.pinRows = pin, cols, rows
 	s.trigger()
 }
 
@@ -617,57 +611,4 @@ func (s *session) notice(text string) {
 	if err := s.conn.Write(&wire.Event{Kind: wire.EventNotice, Text: text}); err != nil {
 		s.log.Debug("notice not delivered", "err", err)
 	}
-}
-
-// release puts the window back as it was. ctx may be cancelled by now, so it
-// has its own.
-func (s *session) release() {
-	if s.pin == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.tmuxTO)
-	defer cancel()
-	if err := s.ctl.Unpin(ctx, s.pin); err != nil {
-		s.log.Warn("releasing the pane failed", "err", err)
-	}
-	s.pin = nil
-}
-
-// checkYield releases the window when somebody types at a regular client of
-// the session: the desk has priority over the viewer.
-func (s *session) checkYield() error {
-	if s.pin == nil {
-		return nil
-	}
-	ctx, cancel := s.tmuxCtx()
-	res, err := s.ctl.Run(ctx, "list-clients -t "+tmuxctl.Quote(s.sessionID)+
-		" -F "+tmuxctl.Quote("#{client_control_mode} #{client_activity}"))
-	cancel()
-	if err != nil {
-		if s.ctx.Err() != nil {
-			return nil
-		}
-		if errors.Is(err, tmuxctl.ErrClosed) {
-			return err
-		}
-		s.log.Debug("listing clients failed", "err", err)
-		return nil
-	}
-	if res[0].Err != nil {
-		s.log.Debug("listing clients failed", "err", res[0].Err)
-		return nil
-	}
-	for _, line := range res[0].Lines {
-		mode, act, ok := strings.Cut(line, " ")
-		if !ok || mode != "0" {
-			continue
-		}
-		if at, err := strconv.ParseInt(act, 10, 64); err == nil && at > s.lastTouch {
-			s.log.Debug("yielding to a client of the host")
-			s.release()
-			s.trigger()
-			return nil
-		}
-	}
-	return nil
 }

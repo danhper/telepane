@@ -6,6 +6,7 @@ After=network.target
 ExecStart="/opt/bin/telepane" daemon --config "/home/a b/cfg.toml"
 Restart=on-failure
 RestartSec=5
+KillMode=mixed
 
 [Install]
 WantedBy=default.target
