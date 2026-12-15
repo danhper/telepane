@@ -197,3 +197,22 @@ type fakeAddr string
 
 func (a fakeAddr) Network() string { return "fake" }
 func (a fakeAddr) String() string  { return string(a) }
+
+func TestDialableSkipsMobileAndTV(t *testing.T) {
+	self := Peer{Name: "me", UserID: 7}
+	mk := func(name, os string, user int64) Peer {
+		return Peer{Name: name, OS: os, UserID: user}
+	}
+	peers := []Peer{
+		mk("laptop", "macOS", 7), mk("server", "linux", 7), mk("unknown", "", 7), mk("odd", "plan9", 7),
+		mk("phone", "iOS", 7), mk("pad", "iPadOS", 7), mk("droid", "android", 7), mk("tv", "tvOS", 7),
+		mk("shout", "ANDROID", 7), mk("other", "linux", 8), mk("me", "linux", 7),
+	}
+	var got []string
+	for _, p := range Dialable(self, peers) {
+		got = append(got, p.Name)
+	}
+	if want := "laptop,server,unknown,odd"; strings.Join(got, ",") != want {
+		t.Errorf("Dialable = %v, want %s", got, want)
+	}
+}

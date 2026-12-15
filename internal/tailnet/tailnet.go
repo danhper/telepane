@@ -61,6 +61,21 @@ func SamePeers(self Peer, peers []Peer) []Peer {
 	return out
 }
 
+// Dialable filters peers to those worth dialling: SamePeers, minus nodes that
+// run a mobile or TV operating system, which cannot host a daemon and would
+// show up for ever as unreachable. An empty or unknown OS is kept.
+func Dialable(self Peer, peers []Peer) []Peer {
+	var out []Peer
+	for _, p := range SamePeers(self, peers) {
+		switch strings.ToLower(p.OS) {
+		case "ios", "ipados", "android", "tvos", "watchos", "visionos":
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // Authorize reports whether the caller at remote may use this daemon: the
 // caller must be a tailnet node owned by the same user as self, or by a login
 // listed in allowLogins. Tagged nodes and unknown addresses are refused. The

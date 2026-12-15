@@ -132,7 +132,7 @@ func (m *Manager) desired(ctx context.Context) (map[string]string, bool) {
 			slog.Warn("fleet: peer discovery failed", "err", err)
 			return nil, false
 		}
-		for _, p := range tailnet.SamePeers(me, peers) {
+		for _, p := range tailnet.Dialable(me, peers) {
 			if len(p.Addrs) == 0 || p.Name == self || p.Name == me.Name {
 				continue
 			}

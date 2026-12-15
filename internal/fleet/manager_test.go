@@ -128,6 +128,17 @@ func TestManagerFollowsPeerList(t *testing.T) {
 	}
 	mu.Unlock()
 
+	// A peer that stops qualifying (here: reported as a phone) loses its entry.
+	phone := peer("charlie", 3, 11, true)
+	phone.OS = "iOS"
+	network.set(peer("bravo", 2, 11, true), phone)
+	tmuxtest.Eventually(t, "charlie removed once it is a phone", func() bool {
+		_, ok := hostsNamed()["charlie"]
+		return !ok
+	})
+	network.set(peer("bravo", 2, 11, true), peer("charlie", 3, 11, true))
+	tmuxtest.Eventually(t, "charlie back", func() bool { return hostsNamed()["charlie"].Connected })
+
 	// Bravo leaves the tailnet: its subscriber stops and its entry goes.
 	if err := cache.writeMirror("bravo", "state", "f", []byte("x"), 0); err != nil {
 		t.Fatal(err)
