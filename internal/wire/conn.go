@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/klauspost/compress/zstd"
@@ -27,9 +29,15 @@ var ErrTooLarge = errors.New("wire: message too large")
 type Conn struct {
 	raw io.ReadWriter
 
-	wmu sync.Mutex
-	bw  *bufio.Writer
-	enc *zstd.Encoder
+	// writeTimeout bounds each Write when the stream supports write
+	// deadlines; zero means unbounded.
+	writeTimeout atomic.Int64
+	closed       atomic.Bool
+
+	wmu  sync.Mutex
+	bw   *bufio.Writer
+	enc  *zstd.Encoder
+	werr error // set once a write failed part way; the stream is then unusable
 
 	br  *bufio.Reader
 	dec *zstd.Decoder
@@ -44,6 +52,22 @@ func NewConn(rw io.ReadWriter) *Conn {
 		br:  bufio.NewReaderSize(rw, 32<<10),
 	}
 }
+
+// ErrClosed is returned by Write after Close.
+var ErrClosed = errors.New("wire: connection closed")
+
+// deadliner is implemented by streams, such as net.Conn, that can bound writes.
+type deadliner interface {
+	SetWriteDeadline(t time.Time) error
+}
+
+// SetWriteTimeout bounds every later Write to d, when the underlying stream
+// supports write deadlines (a net.Conn does). A peer that stops reading would
+// otherwise block Write forever once the socket buffer fills. A Write that
+// fails, a timeout included, may have sent only part of a message, so the Conn
+// is then failed: every later Write returns the same error. Zero removes the
+// bound.
+func (c *Conn) SetWriteTimeout(d time.Duration) { c.writeTimeout.Store(int64(d)) }
 
 // Write sends one message and flushes it.
 func (c *Conn) Write(m Message) error {
@@ -60,10 +84,33 @@ func (c *Conn) Write(m Message) error {
 
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	// Close cannot take wmu while a writer is stuck, so the writer finishes
+	// the encoder's shutdown when it is done.
+	defer c.releaseIfClosed()
+	if c.werr != nil {
+		return c.werr
+	}
+	if c.closed.Load() {
+		return ErrClosed
+	}
+	if d := time.Duration(c.writeTimeout.Load()); d > 0 {
+		if dl, ok := c.raw.(deadliner); ok {
+			_ = dl.SetWriteDeadline(time.Now().Add(d))
+		}
+	}
+	if err := c.send(hdr[:n], payload); err != nil {
+		c.werr = err
+		return err
+	}
+	return nil
+}
+
+// send writes one framed message. The caller holds wmu.
+func (c *Conn) send(hdr, payload []byte) error {
 	// The bufio.Writer makes header and payload, or a whole compressed block,
 	// reach the stream as one write.
 	if c.enc != nil {
-		if _, err := c.enc.Write(hdr[:n]); err != nil {
+		if _, err := c.enc.Write(hdr); err != nil {
 			return err
 		}
 		if _, err := c.enc.Write(payload); err != nil {
@@ -73,7 +120,7 @@ func (c *Conn) Write(m Message) error {
 			return err
 		}
 	} else {
-		if _, err := c.bw.Write(hdr[:n]); err != nil {
+		if _, err := c.bw.Write(hdr); err != nil {
 			return err
 		}
 		if _, err := c.bw.Write(payload); err != nil {
@@ -161,15 +208,28 @@ func (c *Conn) EnableRecvCompression() error {
 	return nil
 }
 
-// Close releases the compression state. It does not close the stream.
-func (c *Conn) Close() {
-	c.wmu.Lock()
-	if c.enc != nil {
+// releaseIfClosed shuts the encoder down once Close has been called. The
+// caller holds wmu.
+func (c *Conn) releaseIfClosed() {
+	if c.closed.Load() && c.enc != nil {
 		// The stream is going away; whatever the encoder would still emit is
 		// of no use, so its error is ignored.
 		_ = c.enc.Close()
+		c.enc = nil
 	}
-	c.wmu.Unlock()
+}
+
+// Close releases the compression state and fails later Writes. It does not
+// close the stream, and it never waits for a Write that is stuck on a dead
+// peer: that Write ends when the stream is closed or its deadline passes, and
+// then releases the encoder itself. Close the stream before or after as
+// appropriate.
+func (c *Conn) Close() {
+	c.closed.Store(true)
+	if c.wmu.TryLock() {
+		c.releaseIfClosed()
+		c.wmu.Unlock()
+	}
 	if c.dec != nil {
 		c.dec.Close()
 	}

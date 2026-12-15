@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
+	"time"
 )
 
 // ErrUnavailable means Tailscale is missing, stopped or logged out.
@@ -126,4 +128,112 @@ func (s *Static) WhoIs(_ context.Context, remote netip.AddrPort) (Identity, erro
 		return id, nil
 	}
 	return Identity{}, fmt.Errorf("tailnet: %s is not a tailnet address", remote.Addr())
+}
+
+// Identity lookups cost a process each, and any node that can reach the daemon
+// may trigger one, so the answer for an address, good or bad, is kept briefly.
+const (
+	// IdentityTTL is how long CacheIdentities keeps an answer.
+	IdentityTTL = 5 * time.Second
+	// maxCachedIdentities bounds the cache; expired entries go first.
+	maxCachedIdentities = 1024
+)
+
+type identityEntry struct {
+	done    chan struct{}
+	id      Identity
+	err     error
+	expires time.Time
+}
+
+type identityCache struct {
+	Network
+	ttl time.Duration
+	now func() time.Time
+
+	mu      sync.Mutex
+	entries map[netip.Addr]*identityEntry
+}
+
+// CacheIdentities wraps n so that WhoIs answers are remembered per address
+// (not per port) for ttl, failures included, and concurrent lookups for one
+// address share a single call. Other methods pass through. A lookup ended by
+// its caller's context is not remembered.
+func CacheIdentities(n Network, ttl time.Duration) Network {
+	return &identityCache{Network: n, ttl: ttl, now: time.Now, entries: map[netip.Addr]*identityEntry{}}
+}
+
+// WhoIs implements Network.
+func (c *identityCache) WhoIs(ctx context.Context, remote netip.AddrPort) (Identity, error) {
+	addr := remote.Addr().Unmap()
+	for {
+		c.mu.Lock()
+		e, ok := c.entries[addr]
+		if ok {
+			select {
+			case <-e.done:
+				if !c.now().Before(e.expires) {
+					delete(c.entries, addr)
+					ok = false
+				}
+			default:
+			}
+		}
+		if !ok {
+			e = &identityEntry{done: make(chan struct{})}
+			c.makeRoom()
+			c.entries[addr] = e
+			c.mu.Unlock()
+			e.id, e.err = c.Network.WhoIs(ctx, remote)
+			c.mu.Lock()
+			e.expires = c.now().Add(c.ttl)
+			if e.err != nil && ctx.Err() != nil {
+				delete(c.entries, addr) // the caller gave up; say nothing about the address
+			}
+			c.mu.Unlock()
+			close(e.done)
+			return e.id, e.err
+		}
+		c.mu.Unlock()
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			return Identity{}, ctx.Err()
+		}
+		c.mu.Lock()
+		cur := c.entries[addr]
+		c.mu.Unlock()
+		if cur != e && e.err != nil {
+			continue // the leader was cancelled; look up again
+		}
+		return e.id, e.err
+	}
+}
+
+// makeRoom evicts finished, expired entries, and an arbitrary one if the cache
+// is still full. The caller holds mu.
+func (c *identityCache) makeRoom() {
+	if len(c.entries) < maxCachedIdentities {
+		return
+	}
+	now := c.now()
+	for a, e := range c.entries {
+		select {
+		case <-e.done:
+			if !now.Before(e.expires) {
+				delete(c.entries, a)
+			}
+		default:
+		}
+	}
+	for a, e := range c.entries {
+		if len(c.entries) < maxCachedIdentities {
+			return
+		}
+		select {
+		case <-e.done:
+			delete(c.entries, a)
+		default:
+		}
+	}
 }
