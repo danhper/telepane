@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"sync"
 	"time"
@@ -48,8 +49,10 @@ type Publisher struct {
 	mu     sync.Mutex
 	inv    wire.Inventory
 	polled bool // the first poll has happened
-	files  map[fileKey]*wire.StateFile
-	subs   map[*subscriber]struct{}
+	// pollErr is the last pane listing error that was logged.
+	pollErr string
+	files   map[fileKey]*wire.StateFile
+	subs    map[*subscriber]struct{}
 }
 
 // subscriber is the per-connection state: the latest inventory wins and file
@@ -123,10 +126,19 @@ func (p *Publisher) poll(ctx context.Context) {
 	case errors.Is(err, ErrNoServer):
 		running = false
 	case err != nil:
-		return // transient failure: keep the last snapshot
+		// Keep the last snapshot, but say why once: a daemon that silently
+		// publishes nothing is hard to diagnose.
+		p.mu.Lock()
+		if msg := err.Error(); msg != p.pollErr {
+			p.pollErr = msg
+			slog.Warn("fleet: listing tmux panes failed", "err", err)
+		}
+		p.mu.Unlock()
+		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.pollErr = ""
 	if p.polled && p.inv.TmuxRunning == running && reflect.DeepEqual(p.inv.Panes, panes) {
 		return
 	}

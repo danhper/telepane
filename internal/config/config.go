@@ -159,13 +159,20 @@ func Path() string {
 }
 
 // RuntimeDir returns the directory for runtime state such as the fleet cache:
-// $TELEPANE_RUNTIME_DIR, else $XDG_RUNTIME_DIR/telepane, else a per-user
-// directory under the system temp dir (macOS has no XDG_RUNTIME_DIR).
+// $TELEPANE_RUNTIME_DIR, else $XDG_RUNTIME_DIR/telepane, else the user cache
+// directory's telepane folder (~/Library/Caches/telepane on macOS,
+// ~/.cache/telepane on Linux). macOS has no XDG_RUNTIME_DIR, and the system
+// temp dir cannot be used there: it depends on TMPDIR, which differs between a
+// launchd service and an ssh session. Only if no cache directory can be found
+// does it fall back to a per-user directory under the temp dir.
 func RuntimeDir() string {
 	if p := os.Getenv(EnvRuntimeDir); p != "" {
 		return p
 	}
 	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
+		return filepath.Join(base, "telepane")
+	}
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
 		return filepath.Join(base, "telepane")
 	}
 	return filepath.Join(os.TempDir(), fmt.Sprintf("telepane-%d", os.Getuid()))

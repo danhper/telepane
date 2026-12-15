@@ -190,3 +190,32 @@ func TestCaptureRepairsOverline(t *testing.T) {
 		t.Errorf("row %q still has the broken overline code", row)
 	}
 }
+
+// A service started by launchd has no locale. tmux then replaces every byte
+// outside printable ASCII in what a client prints, unless the client says it
+// is UTF-8, which Target does for every invocation.
+func TestCaptureWithoutALocale(t *testing.T) {
+	for _, name := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		t.Setenv(name, "C")
+	}
+	s := tmuxtest.Start(t)
+	pane := s.NewWindow(`printf 'h\303\251llo \343\201\202 END'; sleep 600`)
+	s.WaitForText(pane, "END")
+	c := attach(t, s, "main")
+	snap, err := c.Capture(ctxT(t), pane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := string(snap.Lines[0]); !strings.HasPrefix(row, "héllo あ END") {
+		t.Fatalf("row = %q, want the UTF-8 text unchanged", row)
+	}
+	// One-shot commands too: a control character used as a field separator
+	// must survive.
+	out, err := s.Target.Run(ctxT(t), "display-message", "-p", "-t", pane, "a\x1fb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "a\x1fb" {
+		t.Fatalf("display-message printed %q, want the separator unchanged", out)
+	}
+}

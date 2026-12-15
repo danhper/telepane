@@ -132,7 +132,7 @@ func (m *Manager) desired(ctx context.Context) (map[string]string, bool) {
 			slog.Warn("fleet: peer discovery failed", "err", err)
 			return nil, false
 		}
-		for _, p := range tailnet.SamePeers(me, peers) {
+		for _, p := range tailnet.Dialable(me, peers) {
 			if len(p.Addrs) == 0 || p.Name == self || p.Name == me.Name {
 				continue
 			}
@@ -177,6 +177,18 @@ func (m *Manager) refresh(ctx context.Context) {
 		if _, readded := want[name]; !readded {
 			if err := m.o.Cache.RemoveHost(name); err != nil {
 				slog.Warn("fleet: cannot remove host", "host", name, "err", err)
+			}
+		}
+	}
+	// Entries left in the cache by an earlier run, for hosts that are no
+	// longer peers, would otherwise be listed as offline forever.
+	if cached, err := m.o.Cache.ReadHosts(); err == nil {
+		for _, h := range cached {
+			if _, keep := want[h.Host]; keep {
+				continue
+			}
+			if err := m.o.Cache.RemoveHost(h.Host); err != nil {
+				slog.Warn("fleet: cannot remove host", "host", h.Host, "err", err)
 			}
 		}
 	}

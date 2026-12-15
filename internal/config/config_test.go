@@ -99,8 +99,20 @@ func TestPaths(t *testing.T) {
 		t.Errorf("RuntimeDir = %q", got)
 	}
 	t.Setenv("XDG_RUNTIME_DIR", "")
-	if got := RuntimeDir(); !strings.Contains(got, "telepane-") {
-		t.Errorf("RuntimeDir fallback = %q", got)
+	// The fallback must not depend on TMPDIR.
+	t.Setenv("TMPDIR", "/somewhere/else")
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		t.Skipf("no user cache dir: %v", err)
+	}
+	if got := RuntimeDir(); got != filepath.Join(cache, "telepane") {
+		t.Errorf("RuntimeDir fallback = %q, want under %q", got, cache)
+	}
+	// With no cache dir either, the temp fallback applies.
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	if got := RuntimeDir(); !strings.Contains(got, "telepane-") || !strings.HasPrefix(got, "/somewhere/else") {
+		t.Errorf("RuntimeDir temp fallback = %q", got)
 	}
 	t.Setenv(EnvConfig, "/elsewhere.toml")
 	t.Setenv(EnvRuntimeDir, "/rt")
