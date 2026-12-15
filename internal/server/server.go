@@ -251,7 +251,16 @@ func (s *Server) Run(ctx context.Context) error {
 			s.waitHandlers()
 			return fmt.Errorf("accept: %w", err)
 		}
+		// Connections are counted here, in the order they are accepted, and
+		// one over a cap is closed without a goroutine or a reply.
+		release, ok := s.lim.admit(nc.RemoteAddr())
+		if !ok {
+			s.log.Debug("too many connections, dropping", "remote", nc.RemoteAddr().String())
+			nc.Close()
+			continue
+		}
 		if !s.track(nc) {
+			release()
 			nc.Close()
 			continue
 		}
@@ -259,6 +268,7 @@ func (s *Server) Run(ctx context.Context) error {
 		go func() {
 			defer s.wg.Done()
 			defer s.untrack(nc)
+			defer release()
 			s.handle(ctx, nc)
 		}()
 	}
@@ -382,14 +392,6 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 	}
 	remote := nc.RemoteAddr()
 	log := s.log.With("remote", remote.String())
-	release, ok := s.lim.admit(remote)
-	if !ok {
-		// Over a cap: do no work at all, not even a refusal. The caller closes
-		// the connection.
-		log.Debug("too many connections, dropping")
-		return
-	}
-	defer release()
 	c := wire.NewConn(nc)
 	defer c.Close()
 
