@@ -91,6 +91,13 @@ type pendingInput struct {
 	data []byte
 }
 
+// outMsg is a message queued for the daemon. at is when the user typed an
+// Input, so that its age survives a requeue.
+type outMsg struct {
+	m  wire.Message
+	at time.Time
+}
+
 type dialResult struct {
 	conn     net.Conn
 	wc       *wire.Conn
@@ -106,8 +113,12 @@ type session struct {
 	wc   *wire.Conn
 	msgs chan wire.Message
 	dead chan error
-	out  chan wire.Message
+	out  chan outMsg
 	stop chan struct{}
+	// writerDone is closed when writeLoop has returned; failed is then the
+	// message whose write did not complete, if any.
+	writerDone chan struct{}
+	failed     *outMsg
 
 	seq       uint64
 	gotFrame  bool
@@ -311,6 +322,9 @@ func (v *viewer) dial(cols, rows int) dialResult {
 		return res
 	}
 	_ = conn.SetDeadline(time.Time{})
+	// Bound every later write: a daemon that stops reading must not stall the
+	// write loop for ever.
+	wc.SetWriteTimeout(writeTimeout)
 	res.conn, res.wc = conn, wc
 	return res
 }
@@ -330,12 +344,13 @@ func (v *viewer) onDialed(r dialResult) (reject, err error) {
 	v.backoff = backoffMin
 	s := &session{
 		conn: r.conn, wc: r.wc,
-		msgs:      make(chan wire.Message),
-		dead:      make(chan error, 2),
-		out:       make(chan wire.Message, outQueueLen),
-		stop:      make(chan struct{}),
-		silence:   time.NewTimer(silenceTimeout),
-		helloCols: r.cols, helloRows: r.rows,
+		msgs:       make(chan wire.Message),
+		dead:       make(chan error, 2),
+		out:        make(chan outMsg, outQueueLen),
+		stop:       make(chan struct{}),
+		writerDone: make(chan struct{}),
+		silence:    time.NewTimer(silenceTimeout),
+		helloCols:  r.cols, helloRows: r.rows,
 	}
 	v.sess = s
 	v.state = nil
@@ -343,7 +358,7 @@ func (v *viewer) onDialed(r dialResult) (reject, err error) {
 	swg.Add(2)
 	v.wg.Add(2)
 	go func() { defer v.wg.Done(); defer swg.Done(); s.readLoop() }()
-	go func() { defer v.wg.Done(); defer swg.Done(); s.writeLoop() }()
+	go func() { defer v.wg.Done(); defer swg.Done(); defer close(s.writerDone); s.writeLoop() }()
 	v.wg.Add(1)
 	go func() {
 		defer v.wg.Done()
@@ -376,8 +391,8 @@ func (s *session) writeLoop() {
 	for {
 		select {
 		case m := <-s.out:
-			_ = s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if err := s.wc.Write(m); err != nil {
+			if err := s.wc.Write(m.m); err != nil {
+				s.failed = &m
 				s.fail(err)
 				return
 			}
@@ -409,8 +424,12 @@ func (v *viewer) drop(why string) {
 	v.sess = nil
 	v.state = nil
 	close(s.stop)
+	// Closing the connection ends a write in progress at once.
 	_ = s.conn.Close()
+	<-s.writerDone
 	s.silence.Stop()
+	v.pending = append(s.unsentInput(), v.pending...)
+	v.limitPending()
 	if v.runCtx.Err() != nil {
 		return
 	}
@@ -419,52 +438,109 @@ func (v *viewer) drop(why string) {
 	v.scheduleRetry()
 }
 
-// send queues m for the daemon. A full queue means the daemon is not reading,
-// so the connection goes.
-func (v *viewer) send(m wire.Message) {
-	s := v.sess
-	if s == nil {
-		return
+// unsentInput returns the Inputs that never reached the daemon, oldest first:
+// the one whose write failed, then those still queued. The write loop has
+// ended.
+func (s *session) unsentInput() []pendingInput {
+	var out []pendingInput
+	add := func(m outMsg) {
+		if in, ok := m.m.(*wire.Input); ok {
+			out = append(out, pendingInput{at: m.at, data: in.Data})
+		}
 	}
-	select {
-	case s.out <- m:
-	default:
-		v.drop("write queue full")
+	if s.failed != nil {
+		add(*s.failed)
+	}
+	for {
+		select {
+		case m := <-s.out:
+			add(m)
+		default:
+			return out
+		}
 	}
 }
 
+// limitPending enforces the size limit on pending, keeping the oldest input
+// and dropping what does not fit: a hole in the middle would reorder what the
+// user meant.
+func (v *viewer) limitPending() {
+	total := 0
+	for i, p := range v.pending {
+		if total+len(p.data) > inputMaxBytes {
+			v.log.Debug("input dropped while disconnected", "bytes", len(p.data))
+			v.pending = v.pending[:i]
+			v.overflow = true
+			break
+		}
+		total += len(p.data)
+	}
+	v.pendingBytes = total
+}
+
+// send queues m for the daemon. A full queue means the daemon is not reading,
+// so the connection goes and send reports false.
+func (v *viewer) send(m wire.Message) bool { return v.sendAt(m, time.Time{}) }
+
+func (v *viewer) sendAt(m wire.Message, at time.Time) bool {
+	s := v.sess
+	if s == nil {
+		return false
+	}
+	select {
+	case s.out <- outMsg{m: m, at: at}:
+		return true
+	default:
+		v.drop("write queue full")
+		return false
+	}
+}
+
+// sendInput queues p, as typed at p.at, for the daemon.
+func (v *viewer) sendInput(p pendingInput) bool {
+	if v.sess == nil {
+		return false
+	}
+	v.sess.seq++
+	return v.sendAt(&wire.Input{Seq: v.sess.seq, Data: p.data}, p.at)
+}
+
 func (v *viewer) onInput(chunk []byte) {
-	if v.sess != nil {
-		v.sess.seq++
-		v.send(&wire.Input{Seq: v.sess.seq, Data: chunk})
+	p := pendingInput{at: time.Now(), data: chunk}
+	if v.sess != nil && v.sendInput(p) {
 		return
 	}
 	// Disconnected: keep recent, small amounts only, so that old keystrokes do
-	// not run long after they were typed.
+	// not run long after they were typed. A failed send has dropped the
+	// connection and put what it never delivered into pending, ahead of p.
 	if v.overflow || v.pendingBytes+len(chunk) > inputMaxBytes {
 		v.overflow = true
 		v.log.Debug("input dropped while disconnected", "bytes", len(chunk))
 		return
 	}
-	v.pending = append(v.pending, pendingInput{at: time.Now(), data: chunk})
+	v.pending = append(v.pending, p)
 	v.pendingBytes += len(chunk)
 	v.log.Debug("input queued while disconnected", "bytes", len(chunk))
 }
 
+// flushPending sends the input typed while disconnected, in order. Whatever
+// could not be queued, because the new connection failed again, goes back to
+// pending after what that connection never delivered.
 func (v *viewer) flushPending() {
 	now := time.Now()
-	for _, p := range v.pending {
-		if v.sess == nil {
-			break
-		}
+	todo := v.pending
+	v.pending, v.pendingBytes, v.overflow = nil, 0, false
+	for i, p := range todo {
 		if now.Sub(p.at) > inputMaxAge {
 			v.log.Debug("old input dropped", "bytes", len(p.data))
 			continue
 		}
-		v.sess.seq++
-		v.send(&wire.Input{Seq: v.sess.seq, Data: p.data})
+		if !v.sendInput(p) {
+			v.pending = append(v.pending, todo[i:]...)
+			v.limitPending()
+			return
+		}
 	}
-	v.pending, v.pendingBytes, v.overflow = nil, 0, false
 }
 
 func (v *viewer) onResize() error {
