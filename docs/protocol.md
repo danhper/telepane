@@ -71,10 +71,15 @@ The server keeps the newest state only:
   been injected, by a size change, and by a slow fallback timer (1 s).
 - After a trigger it waits 2 ms so that a burst becomes one frame.
 - It sends at most one frame per `interval`, where `interval` is half the
-  smoothed round trip, clamped to 8 ms .. 100 ms.
+  smoothed round trip, clamped to 16 ms .. 100 ms. A frame goes out at once when
+  the previous one was sent longer ago than that, so the echo of a keystroke
+  typed on a quiet screen is never held back. The lower bound also caps what a
+  viewer costs the tmux server: a capture takes about 3 ms of its single thread.
 - It sends nothing while more than 4 frames are unacknowledged. When an ack
   arrives it captures the current state and sends that.
 - A capture identical to the last sent frame sends nothing.
+- If the pane reports synchronized output in progress, the capture is retried on
+  the next output or after 20 ms, and taken regardless after 150 ms.
 
 ### Liveness and reconnect
 
@@ -82,6 +87,11 @@ The viewer sends `Ping` every 2 s. If nothing arrives from the server for 6 s it
 closes the connection and reconnects with backoff (100 ms doubling to 2 s). On
 reconnect it sends a fresh `Hello` and receives a full frame. The server treats
 a silent client the same way and tears the session down after 15 s.
+
+Input typed while the link is down is kept for at most 5 s and 4 kB and sent
+after the reconnect; anything beyond that is dropped, so that old keystrokes do
+not run long after they were typed. `Input.seq` restarts at 1 on every
+connection.
 
 ## Fleet session
 
