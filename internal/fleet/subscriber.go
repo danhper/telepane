@@ -34,6 +34,10 @@ type SubscriberOptions struct {
 	Cache   *Cache
 	// Dial defaults to a net.Dialer with a 5 s timeout.
 	Dial DialFunc
+	// Authorize, when set, is called with the address that answered, before
+	// anything is sent to it or read from it. A non-nil error refuses the
+	// peer. The Manager sets it to the identity check for tailnet peers.
+	Authorize func(ctx context.Context, remote net.Addr) error
 }
 
 // Subscriber keeps one fleet session to a peer alive and mirrors what it
@@ -49,6 +53,10 @@ type Subscriber struct {
 	hf       HostFile
 	lastRx   atomic.Int64 // unix nanoseconds of the last message received
 	received map[string]bool
+	budget   *mirrorBudget
+	// warned remembers the limits already reported, so that a peer that keeps
+	// exceeding one is logged once, not on every reconnect.
+	warned map[string]bool
 }
 
 // NewSubscriber returns a Subscriber; call Run to start it.
@@ -136,6 +144,20 @@ func (s *Subscriber) session(ctx context.Context) (connected bool, err error) {
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()
 
+	// Whatever answered must be who we mean before it can write inventory or
+	// mirror files that other tools trust.
+	if s.o.Authorize != nil {
+		actx, cancelAuth := context.WithTimeout(ctx, s.handshakeTimeout)
+		err := s.o.Authorize(actx, nc.RemoteAddr())
+		cancelAuth()
+		if err != nil {
+			if !s.warned["identity"] {
+				s.warn("identity", "fleet: refusing peer that failed the identity check", "host", s.o.Host, "err", err)
+			}
+			return false, fmt.Errorf("refused: %w", err)
+		}
+	}
+
 	c := wire.NewConn(nc)
 	defer c.Close()
 	_ = nc.SetDeadline(time.Now().Add(s.handshakeTimeout))
@@ -144,6 +166,9 @@ func (s *Subscriber) session(ctx context.Context) (connected bool, err error) {
 		return false, err
 	}
 	_ = nc.SetDeadline(time.Time{})
+	// Our own writes are only Pings, but a peer that stops reading must not
+	// block them for ever.
+	c.SetWriteTimeout(s.deadAfter)
 	s.lastRx.Store(time.Now().UnixNano())
 
 	s.hf.Connected, s.hf.Error = true, ""
@@ -155,6 +180,7 @@ func (s *Subscriber) session(ctx context.Context) (connected bool, err error) {
 	}
 	s.save()
 	s.received = map[string]bool{}
+	s.budget = newMirrorBudget()
 
 	var wg sync.WaitGroup
 	pctx, cancelPing := context.WithCancel(ctx)
@@ -196,7 +222,6 @@ func (s *Subscriber) pinger(ctx context.Context, nc net.Conn, c *wire.Conn) {
 			return
 		case <-t.C:
 		}
-		_ = nc.SetWriteDeadline(time.Now().Add(s.deadAfter))
 		if err := c.Write(&wire.Ping{T: time.Now().UnixNano()}); err != nil {
 			// The reader notices the broken link; closing wakes it at once.
 			nc.Close()
@@ -228,17 +253,42 @@ func (s *Subscriber) apply(m wire.Message) {
 	}
 }
 
+// warn logs once per key.
+func (s *Subscriber) warn(key, msg string, args ...any) {
+	if s.warned == nil {
+		s.warned = map[string]bool{}
+	}
+	if s.warned[key] {
+		return
+	}
+	s.warned[key] = true
+	slog.Warn(msg, args...)
+}
+
 func (s *Subscriber) applyFile(m *wire.StateFile) {
 	var err error
 	if m.Deleted {
 		err = s.o.Cache.removeMirror(s.o.Host, m.Channel, m.Path)
+		if s.budget != nil {
+			s.budget.forget(m.Channel, m.Path)
+		}
 	} else {
+		if s.budget != nil {
+			if ok, why := s.budget.admit(m.Channel, m.Path, len(m.Data)); !ok {
+				s.warn("mirror/"+m.Channel+"/"+why, "fleet: refusing mirrored file from peer",
+					"host", s.o.Host, "channel", m.Channel, "path", m.Path, "reason", why)
+				return
+			}
+		}
 		err = s.o.Cache.writeMirror(s.o.Host, m.Channel, m.Path, m.Data, m.ModTime)
 		if err == nil && s.received != nil {
 			s.received[m.Channel+"/"+m.Path] = true
 		}
 	}
 	if err != nil {
+		if !m.Deleted && s.budget != nil {
+			s.budget.forget(m.Channel, m.Path)
+		}
 		slog.Warn("fleet: ignoring mirrored file", "host", s.o.Host, "channel", m.Channel, "path", m.Path, "err", err)
 	}
 }

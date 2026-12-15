@@ -1,14 +1,14 @@
 package viewer
 
 import (
-	"context"
-	"errors"
+	"log/slog"
 	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/danhper/telepane/internal/frame"
 	"github.com/danhper/telepane/internal/wire"
 )
 
@@ -45,97 +45,102 @@ func TestQueuedInputSurvivesReconnect(t *testing.T) {
 	}
 }
 
-// stallAfterConn lets the first n writes through and then stalls like
-// stallConn.
-type stallAfterConn struct {
-	*stallConn
-	writes atomic.Int32
-	n      int32
+// fakeSession is a session with no loops running, so that a test decides what
+// the write side has done.
+func fakeSession(t *testing.T, queue int) *session {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	s := &session{
+		conn: a, wc: wire.NewConn(a),
+		out: make(chan outMsg, queue), stop: make(chan struct{}), writerDone: make(chan struct{}),
+		dead: make(chan error, 2), silence: time.NewTimer(time.Hour),
+	}
+	close(s.writerDone)
+	return s
 }
 
-func (c *stallAfterConn) Write(p []byte) (int, error) {
-	if c.writes.Add(1) > c.n {
-		c.stalled.Store(true)
+func queuedInputs(s *session) (got []string, seqs []uint64) {
+	for {
+		select {
+		case m := <-s.out:
+			in := m.m.(*wire.Input)
+			got = append(got, string(in.Data))
+			seqs = append(seqs, in.Seq)
+		default:
+			return
+		}
 	}
-	return c.stallConn.Write(p)
 }
 
 // A send that fails while pending input is flushed after a reconnect leaves
-// the rest of it pending.
+// the rest of it pending, behind what the failed connection never delivered.
 func TestFailedFlushKeepsPendingInput(t *testing.T) {
-	var dials atomic.Int32
-	var blocked atomic.Bool
-	h := startTuned(t, func() { outQueueLen, writeTimeout = 2, time.Hour },
-		func(o *Options) {
-			o.Dial = func(ctx context.Context, addr string) (net.Conn, error) {
-				if blocked.Load() {
-					return nil, errors.New("blocked by test")
-				}
-				c, err := defaultDial(ctx, addr)
-				if err != nil {
-					return nil, err
-				}
-				if dials.Add(1) != 2 {
-					return c, nil
-				}
-				// The second connection takes the Hello and nothing after it,
-				// so its small queue fills up while the input is flushed.
-				return &stallAfterConn{stallConn: &stallConn{Conn: c, closed: make(chan struct{})}, n: 1}, nil
-			}
-		})
-	c := h.d.accept(t)
-	blocked.Store(true)
-	c.conn.Close()
-	eventually(t, "the viewer to notice the loss", func() bool {
-		return strings.Contains(string(h.term.output()), "reconnecting to duvel...")
-	})
+	fast(t)
+	term := newFakeTerm(40, 10)
+	v := &viewer{
+		o: Options{Label: "duvel", Term: term}, log: slog.New(slog.DiscardHandler),
+		p: frame.NewPainter(term, 40, 10), cols: 40, rows: 10,
+		runCtx: t.Context(), retry: time.NewTimer(time.Hour), backoff: time.Millisecond,
+	}
+	defer v.retry.Stop()
+	now := time.Now()
 	for _, s := range []string{"a", "b", "c", "d"} {
-		h.term.type_(t, s)
+		v.pending = append(v.pending, pendingInput{at: now, data: []byte(s)})
+		v.pendingBytes++
 	}
-	eventually(t, "input queued", func() bool { return h.logs.count("input queued while disconnected") == 4 })
-	blocked.Store(false)
 
-	// The second connection fails the flush; later ones may too, since the
-	// queue is tiny. Whatever happens, the daemon sees each input once, in
-	// order, across all connections.
+	// The queue takes two inputs; the third send finds it full and drops the
+	// connection, which hands back what was queued.
+	v.sess = fakeSession(t, 2)
+	v.flushPending()
+	if v.sess != nil {
+		t.Fatal("connection survived a full queue")
+	}
 	var got string
-	var last *dconn
-	for len(got) < 4 {
-		c := h.d.accept(t)
-		last = c
-	read:
-		for len(got) < 4 {
-			select {
-			case m, ok := <-c.in:
-				if !ok {
-					break read
-				}
-				if in, ok := m.(*wire.Input); ok {
-					got += string(in.Data)
-				}
-			case <-time.After(waitFor):
-				t.Fatalf("timed out; input so far %q", got)
-			}
-		}
+	for _, p := range v.pending {
+		got += string(p.data)
 	}
-	if got != "abcd" {
-		t.Fatalf("input across connections = %q, want \"abcd\"", got)
+	if got != "abcd" || v.pendingBytes != 4 {
+		t.Fatalf("pending after the failed flush = %q (%d bytes), want \"abcd\"", got, v.pendingBytes)
 	}
-	h.term.type_(t, "e")
-	for !strings.HasSuffix(got, "e") {
-		select {
-		case m, ok := <-last.in:
-			if !ok {
-				t.Fatalf("connection closed; input so far %q", got)
-			}
-			if in, ok := m.(*wire.Input); ok {
-				got += string(in.Data)
-			}
-		case <-time.After(waitFor):
-			t.Fatalf("timed out; input so far %q", got)
-		}
+
+	// The next connection takes all of it, in order, numbered from 1.
+	s2 := fakeSession(t, 8)
+	v.sess = s2
+	v.flushPending()
+	inputs, seqs := queuedInputs(s2)
+	if strings.Join(inputs, "") != "abcd" || seqs[0] != 1 || seqs[3] != 4 {
+		t.Fatalf("second flush sent %q seqs %v", inputs, seqs)
 	}
-	if got != "abcde" {
-		t.Fatalf("input = %q, want \"abcde\"", got)
+	if len(v.pending) != 0 || v.pendingBytes != 0 {
+		t.Fatalf("pending not emptied: %d items, %d bytes", len(v.pending), v.pendingBytes)
+	}
+}
+
+// Input typed while the queue is full is kept too: the send that drops the
+// connection must not swallow it.
+func TestInputThatFindsFullQueueIsKept(t *testing.T) {
+	fast(t)
+	term := newFakeTerm(40, 10)
+	v := &viewer{
+		o: Options{Label: "duvel", Term: term}, log: slog.New(slog.DiscardHandler),
+		p: frame.NewPainter(term, 40, 10), cols: 40, rows: 10,
+		runCtx: t.Context(), retry: time.NewTimer(time.Hour), backoff: time.Millisecond,
+	}
+	defer v.retry.Stop()
+	v.sess = fakeSession(t, 2)
+	for _, s := range []string{"a", "b", "c"} {
+		v.onInput([]byte(s))
+	}
+	if v.sess != nil {
+		t.Fatal("connection survived a full queue")
+	}
+	var got string
+	for _, p := range v.pending {
+		got += string(p.data)
+	}
+	if got != "abc" {
+		t.Fatalf("pending = %q, want \"abc\"", got)
 	}
 }

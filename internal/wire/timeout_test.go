@@ -113,7 +113,8 @@ func TestCloseDoesNotWaitForStuckWriter(t *testing.T) {
 	// Let the writer fill the socket buffers and block.
 	time.Sleep(300 * time.Millisecond)
 	select {
-	case <-writerDone:
+	case werr := <-writerDone:
+		_ = werr
 		t.Fatal("writer was not stuck")
 	default:
 	}
@@ -127,7 +128,8 @@ func TestCloseDoesNotWaitForStuckWriter(t *testing.T) {
 	}
 	nc.Close()
 	select {
-	case <-writerDone:
+	case werr := <-writerDone:
+		_ = werr
 	case <-time.After(5 * time.Second):
 		t.Fatal("writer did not end once the stream was closed")
 	}

@@ -153,6 +153,18 @@ Tailscale user (or users listed in the config). Tailscale provides encryption.
 A listener on loopback with identity checks off exists for tests only and
 refuses non-loopback addresses.
 
+Strangers on the tailnet cannot make the daemon do unbounded work: it keeps at
+most 256 connections open, 16 per remote address and 8 waiting for an identity
+lookup, and closes the others without a word. Identity lookups are cached per
+address for 5 s, failures included, so a burst from one address costs one
+`tailscale whois`.
+
+Peers the daemon dials get the same check. After connecting, and before
+trusting anything the peer sends, it asks Tailscale who owns the address that
+answered and refuses a peer that is not this user's (or allowed by the
+config). The refusal shows in the host's `error` field. Loopback peers and runs
+without a tailnet are not checked.
+
 ## Milestones
 
 1. Contracts, tmux control client, frame diff and painter, fleet inventory, CLI

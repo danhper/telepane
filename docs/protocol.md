@@ -91,7 +91,17 @@ a silent client the same way and tears the session down after 15 s.
 Input typed while the link is down is kept for at most 5 s and 4 kB and sent
 after the reconnect; anything beyond that is dropped, so that old keystrokes do
 not run long after they were typed. `Input.seq` restarts at 1 on every
-connection.
+connection. Input that was queued for the old connection but never written to
+it goes back in front of the input typed since, in order, under the same limits;
+only what was written is removed.
+
+### Write timeouts
+
+Every write has a deadline: 10 s on the daemon (after the `Hello`), 5 s in the
+viewer, and 6 s in the fleet subscriber. A peer that stops reading while its TCP
+keeps acknowledging would otherwise block the writer for ever. A write that
+fails or times out may have sent part of a message, so the connection is dead
+from then on and the session ends.
 
 ## Fleet session
 
@@ -104,6 +114,11 @@ The subscriber dials the publisher with `kind: fleet`. The publisher sends:
 | `Event{kind: synced}` | Sent once, after that initial batch. The subscriber then removes mirrored files it holds that were not in the batch. |
 
 The subscriber sends `Ping` as above.
+
+The subscriber does not trust the publisher's discipline. It refuses a
+`StateFile` over 1 MiB (the publisher's own rule), keeps at most 2048 files and
+64 MiB per host and channel and 64 channels per host, and logs the first time
+a peer exceeds one of these. The valid files are not affected.
 
 ## RPC session
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,8 +17,11 @@ import (
 // ManagerOptions configures a Manager.
 type ManagerOptions struct {
 	// Network may be nil when discovery is off.
-	Network  tailnet.Network
-	Discover bool
+	Network tailnet.Network
+	// AllowLogins are the tailnet logins, besides this host's own user, whose
+	// nodes a dialled peer may belong to. Empty means only this user's.
+	AllowLogins []string
+	Discover    bool
 	// Hosts lists extra peers as "name" or "name:port".
 	Hosts []string
 	// Port is the default port for discovered and port-less hosts; default
@@ -34,6 +38,10 @@ type ManagerOptions struct {
 // Manager keeps one Subscriber per peer.
 type Manager struct {
 	o ManagerOptions
+
+	// who is Network with cached identity lookups; nil when there is no
+	// Network, in which case dialled peers are not identity-checked.
+	who tailnet.Network
 
 	mu   sync.Mutex
 	subs map[string]*running
@@ -53,7 +61,42 @@ func NewManager(o ManagerOptions) *Manager {
 	if o.Refresh <= 0 {
 		o.Refresh = 30 * time.Second
 	}
-	return &Manager{o: o, subs: map[string]*running{}}
+	m := &Manager{o: o, subs: map[string]*running{}}
+	if o.Network != nil {
+		m.who = tailnet.CacheIdentities(o.Network, tailnet.IdentityTTL)
+	}
+	return m
+}
+
+// authorize is the identity check a dialled peer must pass: the same rule as
+// for incoming callers. Peers on this machine are exempt, since the tailnet
+// knows nothing about them.
+func (m *Manager) authorize(ctx context.Context, remote net.Addr) error {
+	if isLoopbackAddr(remote) {
+		return nil
+	}
+	self, err := m.o.Network.Self(ctx)
+	if err != nil {
+		return err
+	}
+	return tailnet.Authorize(ctx, m.who, self, remote, m.o.AllowLogins)
+}
+
+func isLoopbackAddr(a net.Addr) bool {
+	var ip netip.Addr
+	switch a := a.(type) {
+	case *net.TCPAddr:
+		ip, _ = netip.AddrFromSlice(a.IP)
+	case nil:
+		return false
+	default:
+		ap, err := netip.ParseAddrPort(a.String())
+		if err != nil {
+			return false
+		}
+		ip = ap.Addr()
+	}
+	return ip.Unmap().IsLoopback()
 }
 
 // Run starts subscribers for the peers it finds, stops those that left the
@@ -142,10 +185,14 @@ func (m *Manager) refresh(ctx context.Context) {
 			continue
 		}
 		sctx, cancel := context.WithCancel(ctx)
-		sub := NewSubscriber(SubscriberOptions{
+		so := SubscriberOptions{
 			Host: name, Addr: addr, Self: m.o.Self, Version: m.o.Version,
 			Cache: m.o.Cache, Dial: m.o.Dial,
-		})
+		}
+		if m.who != nil {
+			so.Authorize = m.authorize
+		}
+		sub := NewSubscriber(so)
 		r := &running{addr: addr, cancel: cancel, done: make(chan struct{})}
 		go func() {
 			defer close(r.done)
