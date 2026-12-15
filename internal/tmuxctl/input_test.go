@@ -79,3 +79,49 @@ func firstDiff(a, b []byte) int {
 	}
 	return min(len(a), len(b))
 }
+
+func TestSendBytesLeavesCopyMode(t *testing.T) {
+	s := tmuxtest.Start(t)
+	sink := filepath.Join(t.TempDir(), "sink")
+	pane := s.NewWindow(`stty raw -echo; echo READY; exec cat > ` + sink)
+	s.WaitForText(pane, "READY")
+	c := attach(t, s, "main")
+	for _, mode := range [][]string{{"copy-mode", "-t", pane}, {"choose-tree", "-t", pane}} {
+		s.Run(mode...)
+		if got := s.Display(pane, "#{pane_in_mode}"); got != "1" {
+			t.Fatalf("%s: pane_in_mode = %s", mode[0], got)
+		}
+		if err := c.SendBytes(ctxT(t), pane, []byte(mode[0]+" ")); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Display(pane, "#{pane_in_mode}"); got != "0" {
+			t.Fatalf("%s: still in a mode after input", mode[0])
+		}
+	}
+	tmuxtest.Eventually(t, "input to reach the program", func() bool {
+		got, _ := os.ReadFile(sink)
+		return string(got) == "copy-mode choose-tree "
+	})
+}
+
+func TestSendBytesLargePaste(t *testing.T) {
+	s := tmuxtest.Start(t)
+	sink := filepath.Join(t.TempDir(), "sink")
+	pane := s.NewWindow(`stty raw -echo; echo READY; exec cat > ` + sink)
+	s.WaitForText(pane, "READY")
+	c := attach(t, s, "main")
+	paste := make([]byte, 200_000)
+	for i := range paste {
+		paste[i] = byte(' ' + i%90)
+	}
+	if err := c.SendBytes(ctxT(t), pane, paste); err != nil {
+		t.Fatal(err)
+	}
+	tmuxtest.Eventually(t, "the paste to arrive", func() bool {
+		got, _ := os.ReadFile(sink)
+		return len(got) >= len(paste)
+	})
+	if got, _ := os.ReadFile(sink); !bytes.Equal(got, paste) {
+		t.Fatalf("got %d bytes, first difference at %d", len(got), firstDiff(got, paste))
+	}
+}
