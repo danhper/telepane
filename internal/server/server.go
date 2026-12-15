@@ -366,15 +366,8 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 	defer c.Close()
 
 	_ = nc.SetDeadline(time.Now().Add(helloTimeout))
-	hello, err := wire.ReadHello(c)
-	if err != nil {
-		log.Debug("no hello", "err", err)
-		return
-	}
-	if hello.Proto != wire.ProtoVersion {
-		_ = wire.Reject(c, s.ack(), fmt.Sprintf("unsupported protocol version %d, this daemon speaks %d", hello.Proto, wire.ProtoVersion))
-		return
-	}
+	// Identify the caller before reading anything it sent, so that a stranger
+	// cannot make the daemon parse or allocate for its messages.
 	if !s.o.NoAuth {
 		actx, cancel := context.WithTimeout(ctx, helloTimeout)
 		err := tailnet.Authorize(actx, s.o.Network, s.self, remote, s.o.Config.Peers.AllowUsers)
@@ -384,6 +377,15 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 			_ = wire.Reject(c, s.ack(), "not authorized")
 			return
 		}
+	}
+	hello, err := wire.ReadHello(c)
+	if err != nil {
+		log.Debug("no hello", "err", err)
+		return
+	}
+	if hello.Proto != wire.ProtoVersion {
+		_ = wire.Reject(c, s.ack(), fmt.Sprintf("unsupported protocol version %d, this daemon speaks %d", hello.Proto, wire.ProtoVersion))
+		return
 	}
 	_ = nc.SetDeadline(time.Time{})
 
