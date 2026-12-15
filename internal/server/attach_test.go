@@ -587,7 +587,10 @@ func counterOf(row string) int {
 
 func TestLatestStateWins(t *testing.T) {
 	s := tmuxtest.Start(t)
-	pane := s.NewWindow(`i=0; while :; do i=$((i+1)); printf '\033[H\033[KCOUNT %d' $i; done`)
+	// Each update is a synchronized one, so a frame never shows a number that
+	// tmux has only read the first digits of; under load that happened and made
+	// a fresh frame look stale.
+	pane := s.NewWindow(`i=0; while :; do i=$((i+1)); printf '\033[?2026h\033[H\033[KCOUNT %d\033[?2026l' $i; done`)
 	paneCounter := func() int {
 		text := s.CaptureText(pane)
 		line, _, _ := strings.Cut(text, "\n")
