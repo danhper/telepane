@@ -1,0 +1,11 @@
+[Unit]
+Description=telepane daemon
+After=network.target
+
+[Service]
+ExecStart="/opt/bin/telepane" daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
