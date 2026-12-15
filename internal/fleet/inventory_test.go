@@ -25,7 +25,9 @@ func TestListPanes(t *testing.T) {
 	srv := tmuxtest.Start(t)
 	ctx := context.Background()
 
-	w1 := srv.NewWindow("sleep 86400")
+	// exec, so the pane command is sleep whatever /bin/sh is: dash does not
+	// exec the last command of a script and would show up as "sh".
+	w1 := srv.NewWindow("exec sleep 86400")
 	srv.Run("rename-window", "-t", w1, "build")
 	split := srv.Run("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", w1, "sleep 86400")
 	srv.Run("set-option", "-p", "-t", w1, "@pane_role", "sidebar")
