@@ -34,56 +34,71 @@ together with --addr. The daemon's address is --addr, else the address the
 fleet cache records for HOST, else HOST on the configured port.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			in, ok := cmd.InOrStdin().(*os.File)
-			if !ok {
-				return errors.New("attach needs an interactive terminal: stdin is not a terminal")
-			}
-			host, pane, err := parseTarget(args[0], addr != "")
-			if err != nil {
-				return err
-			}
-			cfg, err := loadConfig()
-			if err != nil {
-				return err
-			}
-			daddr := resolveAddr(addr, host, config.RuntimeDir(), cfg.Listen.Port)
-			label := host
-			if label == "" {
-				label = daddr
-			}
-			out, ok := cmd.OutOrStdout().(*os.File)
-			if !ok {
-				out = os.Stdout
-			}
-			t, err := viewer.OSTerminal(in, out)
-			if err != nil {
-				return errors.New("attach needs an interactive terminal: stdin is not a terminal")
-			}
-			if c, ok := t.(io.Closer); ok {
-				defer c.Close()
-			}
-
-			// Not SIGINT: Ctrl-C must reach the remote program as a byte,
-			// which raw mode ensures.
-			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGHUP)
-			defer stop()
-
-			hostname, _ := os.Hostname()
-			hostname, _, _ = strings.Cut(hostname, ".")
-			msg, err := viewer.Run(ctx, viewer.Options{
-				Addr: daddr, Pane: pane, Label: label, ReadOnly: readOnly,
-				Host: hostname, Version: Version, Term: t,
-			})
-			if err != nil {
-				return err
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), "telepane: "+msg)
-			return nil
+			return runAttach(cmd, args[0], addr, readOnly)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "", "daemon address HOST:PORT")
 	cmd.Flags().BoolVar(&readOnly, "read-only", false, "watch only: send no input and never resize the pane")
 	return cmd
+}
+
+// runAttach is `telepane attach`; `telepane open` runs it too when it is not
+// inside tmux.
+func runAttach(cmd *cobra.Command, target, addr string, readOnly bool) error {
+	in, ok := cmd.InOrStdin().(*os.File)
+	if !ok {
+		return errors.New("attach needs an interactive terminal: stdin is not a terminal")
+	}
+	host, pane, err := parseTarget(target, addr != "")
+	if err != nil {
+		return err
+	}
+	daddr, err := daemonAddr(addr, host)
+	if err != nil {
+		return err
+	}
+	label := host
+	if label == "" {
+		label = daddr
+	}
+	out, ok := cmd.OutOrStdout().(*os.File)
+	if !ok {
+		out = os.Stdout
+	}
+	t, err := viewer.OSTerminal(in, out)
+	if err != nil {
+		return errors.New("attach needs an interactive terminal: stdin is not a terminal")
+	}
+	if c, ok := t.(io.Closer); ok {
+		defer c.Close()
+	}
+
+	// Not SIGINT: Ctrl-C must reach the remote program as a byte,
+	// which raw mode ensures.
+	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+
+	hostname, _ := os.Hostname()
+	hostname, _, _ = strings.Cut(hostname, ".")
+	msg, err := viewer.Run(ctx, viewer.Options{
+		Addr: daddr, Pane: pane, Label: label, ReadOnly: readOnly,
+		Host: hostname, Version: Version, Term: t,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), "telepane: "+msg)
+	return nil
+}
+
+// daemonAddr resolves the address of host's daemon (see resolveAddr), reading
+// the configured port. attach, open, new and kill all go through it.
+func daemonAddr(explicit, host string) (string, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return "", err
+	}
+	return resolveAddr(explicit, host, config.RuntimeDir(), cfg.Listen.Port), nil
 }
 
 // parseTarget splits TARGET into a host (empty when TARGET is just a pane) and
