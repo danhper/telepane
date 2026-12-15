@@ -185,10 +185,7 @@ func TestTwoViewers(t *testing.T) {
 	p.eventuallyEqual(rp, small.pane)
 	p.local.WaitForText(big.pane, "> s")
 
-	// The pane stays 80x24 after typing in the big viewer: a session pins at
-	// attach and on Resize only, and typing re-pins only a session that has
-	// yielded (internal/server/attach.go: ensurePinned, applySize).
-	t.Skip("BUG: the pane does not take the size of the viewer that typed last, only of the last to attach or resize")
+	// Typing in the big viewer takes the pane back to its size.
 	typeLocal(p.local, big.pane, "b")
 	tmuxtest.Eventually(t, "pane to take the big viewer's size", func() bool {
 		return paneSize(p.remote, rp) == "100x30"

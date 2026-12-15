@@ -208,6 +208,8 @@ func (s *Server) Run(ctx context.Context) error {
 		Self:     s.host,
 		Version:  s.o.Version,
 		Cache:    s.cache,
+		// Peers the daemon dials must pass the same identity rule as callers.
+		AllowLogins: s.o.Config.Peers.AllowUsers,
 	})
 	var bg sync.WaitGroup
 	bctx, cancelBg := context.WithCancel(ctx)
