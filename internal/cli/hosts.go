@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -71,10 +72,21 @@ func printHosts(w io.Writer, entries []hostsEntry) {
 			state = "offline"
 			if e.Error != "" {
 				state += " (" + clean(e.Error) + ")"
+				if isDialTimeout(e.Error) {
+					state += " (run telepane doctor)"
+				}
 			}
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\n", clean(e.Host), clean(e.Addr), state,
 			ago(e.LastSeen), clean(e.Version), clean(e.TmuxVersion), e.Panes)
 	}
 	_ = tw.Flush()
+}
+
+// isDialTimeout reports whether a host's error is a connection that got no
+// answer, which usually means the tailnet policy blocks the port. The error is
+// stored as text, so this looks for what net's timeout errors say.
+func isDialTimeout(msg string) bool {
+	return strings.Contains(msg, "dial ") &&
+		(strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "deadline exceeded"))
 }
