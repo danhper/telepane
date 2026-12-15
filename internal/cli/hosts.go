@@ -1,0 +1,80 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"text/tabwriter"
+
+	"github.com/spf13/cobra"
+
+	"github.com/danhper/telepane/internal/config"
+	"github.com/danhper/telepane/internal/fleet"
+)
+
+func init() { register(newHostsCmd) }
+
+type hostsEntry struct {
+	Host        string `json:"host"`
+	Addr        string `json:"addr"`
+	Connected   bool   `json:"connected"`
+	Error       string `json:"error,omitempty"`
+	LastSeen    int64  `json:"last_seen"`
+	Version     string `json:"version"`
+	TmuxVersion string `json:"tmux_version"`
+	Panes       int    `json:"panes"`
+}
+
+func newHostsCmd() *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "hosts",
+		Short: "List the other machines this daemon syncs with",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cache := &fleet.Cache{Dir: config.RuntimeDir()}
+			hosts, err := cache.ReadHosts()
+			if err != nil {
+				return err
+			}
+			entries := make([]hostsEntry, 0, len(hosts))
+			for _, h := range hosts {
+				entries = append(entries, hostsEntry{
+					Host: h.Host, Addr: h.Addr, Connected: h.Connected, Error: h.Error,
+					LastSeen: h.LastSeen, Version: h.Version, TmuxVersion: h.TmuxVersion, Panes: len(h.Panes),
+				})
+			}
+			out := cmd.OutOrStdout()
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(map[string]any{"hosts": entries})
+			}
+			printHosts(out, entries)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	return cmd
+}
+
+func printHosts(w io.Writer, entries []hostsEntry) {
+	if len(entries) == 0 {
+		fmt.Fprintln(w, "no hosts known; is the daemon running? (telepane service install)")
+		return
+	}
+	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
+	fmt.Fprintln(tw, "HOST\tADDRESS\tSTATE\tLAST SEEN\tTELEPANE\tTMUX\tPANES")
+	for _, e := range entries {
+		state := "connected"
+		if !e.Connected {
+			state = "offline"
+			if e.Error != "" {
+				state += " (" + clean(e.Error) + ")"
+			}
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\n", clean(e.Host), clean(e.Addr), state,
+			ago(e.LastSeen), clean(e.Version), clean(e.TmuxVersion), e.Panes)
+	}
+	_ = tw.Flush()
+}

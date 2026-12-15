@@ -2,4 +2,115 @@
 
 Open tmux panes that run on your other machines as if they were local.
 
-Work in progress. See `docs/` on the development branch.
+telepane shows one remote tmux pane inside a local terminal and forwards your
+keystrokes to it. It also keeps a list of the panes on all your machines, so a
+sidebar or a picker can show every session and where it runs. Machines reach
+each other over [Tailscale](https://tailscale.com).
+
+It is built for terminal programs that redraw a lot, such as coding agents, on
+links that are not perfect:
+
+- The remote side always sends the newest screen and never a backlog, so a burst
+  of output cannot delay what you type.
+- A dropped connection resumes with one screen's worth of data.
+- The remote tmux is the screen model, so what you see is what you would see at
+  that machine. Any program that works in tmux works here.
+
+Measured over simulated links, with a remote program streaming output: on a
+lossy 120 ms link the echo of a keystroke takes a median of 168 ms through
+telepane and 1.4 s through a plain byte stream; on a 512 kbit/s link, 92 ms
+against more than 3 s. On a quiet screen telepane costs a few milliseconds more
+than a byte stream. See [`docs/benchmark.md`](docs/benchmark.md).
+
+Status: early. It has end-to-end tests but little real-world use yet.
+
+## Requirements
+
+- tmux 3.8 or later on each machine whose panes you want to open.
+- Tailscale on every machine, all signed in as the same user.
+- Linux or macOS.
+
+## Setup
+
+On every machine:
+
+```sh
+just install               # or: go install ./cmd/telepane
+telepane service install   # runs `telepane daemon` as a user service
+telepane doctor            # checks tmux, Tailscale and the daemon
+```
+
+The daemon listens on the machine's Tailscale address only, and accepts only
+machines that belong to your Tailscale user.
+
+## Use
+
+```sh
+telepane ls                          # panes here and on your other machines
+telepane hosts                       # the machines, and whether they answer
+telepane attach duvel:%12            # show a remote pane in this terminal
+telepane open duvel:%12              # same, in its own local tmux window (or focus it)
+telepane new --host duvel --dir /home/me/src/api -- claude
+telepane kill duvel:%12
+```
+
+`attach` takes over the terminal until the remote pane closes; closing the local
+tmux window or pane detaches and leaves the remote program running. While you
+type in a viewer, the remote pane takes the size of your terminal. If someone
+types at the remote machine, its window goes back to that machine's size until
+you type again.
+
+## Configuration
+
+`~/.config/telepane/config.toml` is optional. Everything has a default.
+
+```toml
+[listen]
+port = 29808
+
+[tmux]
+# socket_name = "work"       # serve another tmux server than the default
+
+[peers]
+discover = true              # find your machines through Tailscale
+hosts = []                   # extra machines, "name" or "name:port"
+allow_users = []             # other Tailscale logins allowed to connect
+
+[inventory]
+options = ["@pane_role"]     # tmux user options to publish with each pane
+
+[[mirror]]                   # small state files to copy to your other machines
+name = "tmux-agents"
+path = "/run/user/1000/tmux-agents"
+include = ["*/panes/*.json", "*/activity/*.jsonl"]
+```
+
+`telepane config` prints what is in effect. Restart the service after a change:
+`telepane service restart`.
+
+## For other tools
+
+The daemon writes what it knows under its runtime directory
+(`$XDG_RUNTIME_DIR/telepane`, or a per-user directory under the system temp
+directory on macOS):
+
+- `hosts/<host>.json`: that machine's panes and whether it is reachable.
+- `mirror/<host>/<name>/...`: the files that machine mirrors.
+
+Both are replaced atomically and can be watched for changes.
+
+## How it works
+
+See [`docs/architecture.md`](docs/architecture.md) and
+[`docs/protocol.md`](docs/protocol.md).
+
+## Development
+
+```sh
+just check      # format check, vet, tests, build
+just test-race  # tests with the race detector
+just lint       # golangci-lint
+```
+
+Tests start their own tmux servers on private sockets and never touch yours.
+Read [`AGENTS.md`](AGENTS.md) before contributing.

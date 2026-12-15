@@ -1,0 +1,110 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/danhper/telepane/internal/wire"
+)
+
+func write(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestMissingFileGivesDefaults(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "absent.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Listen.Port != wire.DefaultPort || !cfg.Peers.Discover {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if cfg.Target().Explicit() {
+		t.Fatal("default config must select the default tmux server")
+	}
+}
+
+func TestLoad(t *testing.T) {
+	t.Setenv("HOME", "/home/someone")
+	t.Setenv("TP_TEST_DIR", "/run/x")
+	cfg, err := Load(write(t, `
+[listen]
+port = 4000
+
+[tmux]
+socket_name = "work"
+
+[peers]
+discover = false
+hosts = ["duvel", "box:4001"]
+
+[inventory]
+options = ["@pane_role"]
+
+[[mirror]]
+name = "tmux-agents"
+path = "$TP_TEST_DIR/tmux-agents"
+include = ["*/panes/*.json"]
+
+[[mirror]]
+name = "notes"
+path = "~/notes"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Listen.Port != 4000 || cfg.Peers.Discover || len(cfg.Peers.Hosts) != 2 {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	if got := cfg.Target().SocketName; got != "work" {
+		t.Fatalf("socket name = %q", got)
+	}
+	if cfg.Mirror[0].Path != "/run/x/tmux-agents" || cfg.Mirror[1].Path != "/home/someone/notes" {
+		t.Fatalf("paths not expanded: %+v", cfg.Mirror)
+	}
+}
+
+func TestLoadRejectsMistakes(t *testing.T) {
+	cases := map[string]string{
+		"unknown setting": "[listen]\nprot = 1\n",
+		"valid port":      "[listen]\nport = 70000\n",
+		"plain directory": "[[mirror]]\nname = \"a/b\"\npath = \"/x\"\n",
+		"defined twice":   "[[mirror]]\nname = \"a\"\npath = \"/x\"\n[[mirror]]\nname = \"a\"\npath = \"/y\"\n",
+		"path is empty":   "[[mirror]]\nname = \"a\"\n",
+	}
+	for want, content := range cases {
+		_, err := Load(write(t, content))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got error %v", want, err)
+		}
+	}
+}
+
+func TestPaths(t *testing.T) {
+	t.Setenv(EnvConfig, "")
+	t.Setenv(EnvRuntimeDir, "")
+	t.Setenv("XDG_CONFIG_HOME", "/cfg")
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1")
+	if got := Path(); got != "/cfg/telepane/config.toml" {
+		t.Errorf("Path = %q", got)
+	}
+	if got := RuntimeDir(); got != "/run/user/1/telepane" {
+		t.Errorf("RuntimeDir = %q", got)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if got := RuntimeDir(); !strings.Contains(got, "telepane-") {
+		t.Errorf("RuntimeDir fallback = %q", got)
+	}
+	t.Setenv(EnvConfig, "/elsewhere.toml")
+	t.Setenv(EnvRuntimeDir, "/rt")
+	if Path() != "/elsewhere.toml" || RuntimeDir() != "/rt" {
+		t.Error("environment overrides not honoured")
+	}
+}

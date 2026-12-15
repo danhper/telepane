@@ -1,0 +1,356 @@
+package bench
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Config says what to run and with which binaries.
+type Config struct {
+	Dir      string // scratch directory; tmux sockets live here
+	Telepane string // telepane binary
+	Load     string // benchload binary
+	Self     string // this benchmark binary, for the baseline's two ends
+	Samples  int
+	Warmup   int
+	Reps     int // catch-up repetitions
+	Rate     int // bytes per second of the stream scenario
+	Timeout  time.Duration
+	Log      io.Writer
+}
+
+// tmux is an isolated tmux server on its own socket. Nothing in this package
+// reaches any other tmux server: every call names the socket.
+type tmux struct{ socket string }
+
+func (t tmux) run(args ...string) (string, error) {
+	cmd := exec.Command("tmux", append([]string{"-S", t.socket}, args...)...)
+	cmd.Env = cleanEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("tmux %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimRight(string(out), "\n"), nil
+}
+
+func (t tmux) start() error {
+	if _, err := t.run("-f", "/dev/null", "new-session", "-d", "-s", "keep", "-x", "100", "-y", "30", "sleep 86400"); err != nil {
+		return err
+	}
+	for _, o := range [][]string{
+		{"default-shell", "/bin/sh"},
+		{"status", "off"},
+		{"escape-time", "0"},
+		{"history-limit", "2000"},
+	} {
+		if _, err := t.run("set-option", "-g", o[0], o[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t tmux) kill() { _, _ = t.run("kill-server") }
+
+// Rig holds the remote side of a run: two tmux servers, one for each path so
+// they cannot disturb each other, and the telepane daemon on the first.
+type Rig struct {
+	cfg    Config
+	tp, bl tmux
+	daemon *exec.Cmd
+	addr   string
+	seq    int
+}
+
+var addrRe = regexp.MustCompile(`addr=(\S+)`)
+
+// NewRig starts both tmux servers and the daemon.
+func NewRig(cfg Config) (*Rig, error) {
+	r := &Rig{cfg: cfg,
+		tp: tmux{filepath.Join(cfg.Dir, "tp.s")},
+		bl: tmux{filepath.Join(cfg.Dir, "bl.s")},
+	}
+	if err := r.tp.start(); err != nil {
+		return nil, err
+	}
+	if err := r.bl.start(); err != nil {
+		r.Close()
+		return nil, err
+	}
+	cmd := exec.Command(cfg.Telepane, "daemon", "--listen", "127.0.0.1:0", "--insecure-no-auth", "--tmux-socket-path", r.tp.socket)
+	cmd.Env = r.telepaneEnv()
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		r.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		r.Close()
+		return nil, err
+	}
+	r.daemon = cmd
+	addr := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stderr)
+		for sc.Scan() {
+			if m := addrRe.FindStringSubmatch(sc.Text()); m != nil && strings.Contains(sc.Text(), "listening") {
+				select {
+				case addr <- m[1]:
+				default:
+				}
+			}
+			if strings.Contains(sc.Text(), "level=ERROR") {
+				fmt.Fprintln(cfg.Log, "daemon:", sc.Text())
+			}
+		}
+	}()
+	select {
+	case r.addr = <-addr:
+	case <-time.After(10 * time.Second):
+		r.Close()
+		return nil, fmt.Errorf("daemon did not report its address")
+	}
+	return r, nil
+}
+
+func (r *Rig) telepaneEnv() []string {
+	return append(cleanEnv(),
+		"TELEPANE_REQUIRE_SOCKET=1",
+		"TELEPANE_CONFIG="+filepath.Join(r.cfg.Dir, "telepane.toml"),
+		"TELEPANE_RUNTIME_DIR="+filepath.Join(r.cfg.Dir, "rt"),
+		"TERM=xterm-256color",
+	)
+}
+
+// Close stops the daemon and both tmux servers.
+func (r *Rig) Close() {
+	if r.daemon != nil && r.daemon.Process != nil {
+		_ = r.daemon.Process.Signal(syscall.SIGTERM)
+		t := time.AfterFunc(3*time.Second, func() { _ = r.daemon.Process.Kill() })
+		_ = r.daemon.Wait()
+		t.Stop()
+	}
+	r.tp.kill()
+	r.bl.kill()
+}
+
+// Kind names a measured path.
+type Kind string
+
+// The two paths.
+const (
+	Telepane Kind = "telepane"
+	Baseline Kind = "baseline"
+)
+
+// instance is one path attached to a fresh remote pane running the load
+// program.
+type instance struct {
+	client  *Client
+	loadPID int
+	size    string
+	closers []func()
+}
+
+func (i *instance) close() {
+	if i.client != nil {
+		i.client.Close()
+	}
+	for _, c := range slicesReverse(i.closers) {
+		c()
+	}
+}
+
+func slicesReverse(s []func()) []func() {
+	out := make([]func(), len(s))
+	for i, f := range s {
+		out[len(s)-1-i] = f
+	}
+	return out
+}
+
+// open creates a remote pane running the load program at rate and attaches the
+// path to it.
+func (r *Rig) open(kind Kind, rate int) (*instance, error) {
+	r.seq++
+	name := "b" + strconv.Itoa(r.seq)
+	t := r.tp
+	if kind == Baseline {
+		t = r.bl
+	}
+	load := fmt.Sprintf("exec %s -rate %d", r.cfg.Load, rate)
+	pane, err := t.run("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name, "-x", "100", "-y", "30", load)
+	if err != nil {
+		return nil, err
+	}
+	inst := &instance{}
+	inst.closers = append(inst.closers, func() { _, _ = t.run("kill-session", "-t", name) })
+	pid, err := t.run("display-message", "-p", "-t", pane, "#{pane_pid}")
+	if err != nil {
+		inst.close()
+		return nil, err
+	}
+	inst.loadPID, _ = strconv.Atoi(pid)
+
+	var cmd *exec.Cmd
+	switch kind {
+	case Telepane:
+		cmd = exec.Command(r.cfg.Telepane, "attach", "--addr", r.addr, pane)
+		cmd.Env = r.telepaneEnv()
+	default:
+		sshd, addr, err := startSSHD(r.cfg.Self, t.socket, name)
+		if err != nil {
+			inst.close()
+			return nil, err
+		}
+		inst.closers = append(inst.closers, func() { _ = sshd.Process.Kill(); _ = sshd.Wait() })
+		cmd = exec.Command(r.cfg.Self, "ssh", "-addr", addr)
+		cmd.Env = append(cleanEnv(), "TERM=xterm-256color")
+	}
+	c, err := StartClient(cmd)
+	if err != nil {
+		inst.close()
+		return nil, err
+	}
+	inst.client = c
+	if err := c.Ready(15 * time.Second); err != nil {
+		inst.close()
+		return nil, err
+	}
+	time.Sleep(500 * time.Millisecond)
+	inst.size, _ = t.run("display-message", "-p", "-t", pane, "#{pane_width}x#{pane_height}")
+	return inst, nil
+}
+
+func (r *Rig) logf(format string, a ...any) {
+	fmt.Fprintf(r.cfg.Log, format+"\n", a...)
+}
+
+// measure types warm-up tokens, then n measured ones.
+func (r *Rig) measure(inst *instance, ty *Typist, letter byte, n int) (PathResult, error) {
+	var res PathResult
+	cnt := 0
+	next := func() string { cnt++; return Token(letter, cnt) }
+	for range r.cfg.Warmup {
+		if _, _, err := ty.Sample(inst.client, next(), r.cfg.Timeout); err != nil {
+			return res, err
+		}
+	}
+	for range n {
+		lat, ok, err := ty.Sample(inst.client, next(), r.cfg.Timeout)
+		if err != nil {
+			return res, err
+		}
+		if ok {
+			res.HitsMs = append(res.HitsMs, float64(lat.Microseconds())/1000)
+		} else {
+			res.Misses++
+		}
+	}
+	return res, nil
+}
+
+// catchUp streams for a while, stops the load program and returns the time
+// until the final marker shows, or -1.
+func (r *Rig) catchUp(kind Kind) (float64, error) {
+	inst, err := r.open(kind, r.cfg.Rate)
+	if err != nil {
+		return 0, err
+	}
+	defer inst.close()
+	time.Sleep(5 * time.Second)
+	inst.client.Drain()
+	t0 := time.Now()
+	if err := syscall.Kill(inst.loadPID, syscall.SIGUSR1); err != nil {
+		return 0, err
+	}
+	at, ok := inst.client.Await("zzfinal", 60*time.Second)
+	if !ok {
+		return -1, nil
+	}
+	return float64(at.Sub(t0).Microseconds()) / 1000, nil
+}
+
+// RunProfile runs every scenario on the link the process is currently in.
+func RunProfile(ctx context.Context, cfg Config, p Profile) (*ProfileResult, error) {
+	res := &ProfileResult{
+		Profile: p.Name, Netem: p.Netem, Samples: cfg.Samples, Warmup: cfg.Warmup,
+		TimeoutMs: float64(cfg.Timeout.Milliseconds()), PaneSize: fmt.Sprintf("%dx%d", Cols, Rows),
+		CatchUpRun: cfg.Reps,
+	}
+	var err error
+	res.PingAvgMs, res.PingLoss, err = Ping(20)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(cfg.Log, "[%s] ping avg %.1f ms, loss %.0f%%\n", p.Name, res.PingAvgMs, res.PingLoss)
+	r, err := NewRig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	ty := NewTypist()
+	res.Interkey = ty.Interkey.String() + " (+/-25%)"
+
+	for _, sc := range []struct {
+		name string
+		rate int
+	}{{"quiet", 0}, {"stream", cfg.Rate}} {
+		s := Scenario{Name: sc.name, RateBytes: sc.rate}
+		for _, k := range []Kind{Telepane, Baseline} {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			inst, err := r.open(k, sc.rate)
+			if err != nil {
+				return nil, fmt.Errorf("%s/%s: %w", sc.name, k, err)
+			}
+			if inst.size != res.PaneSize {
+				r.logf("[%s] WARNING %s pane is %s, not %s", p.Name, k, inst.size, res.PaneSize)
+			}
+			if sc.rate > 0 {
+				time.Sleep(3 * time.Second)
+			}
+			pr, err := r.measure(inst, NewTypist(), 'k', cfg.Samples)
+			inst.close()
+			if err != nil {
+				return nil, fmt.Errorf("%s/%s: %w", sc.name, k, err)
+			}
+			p50, _ := pr.Quantile(0.5)
+			r.logf("[%s] %s %s: %d hits, %d misses, p50 %.0f ms", p.Name, sc.name, k, len(pr.HitsMs), pr.Misses, p50)
+			if k == Telepane {
+				s.Telepane = pr
+			} else {
+				s.Baseline = pr
+			}
+		}
+		res.Scenarios = append(res.Scenarios, s)
+	}
+
+	cu := Scenario{Name: "catch-up", RateBytes: cfg.Rate}
+	for range cfg.Reps {
+		for _, k := range []Kind{Telepane, Baseline} {
+			ms, err := r.catchUp(k)
+			if err != nil {
+				return nil, fmt.Errorf("catch-up/%s: %w", k, err)
+			}
+			r.logf("[%s] catch-up %s: %.0f ms", p.Name, k, ms)
+			if k == Telepane {
+				cu.Telepane.CatchUpMs = append(cu.Telepane.CatchUpMs, ms)
+			} else {
+				cu.Baseline.CatchUpMs = append(cu.Baseline.CatchUpMs, ms)
+			}
+		}
+	}
+	res.Scenarios = append(res.Scenarios, cu)
+	return res, nil
+}

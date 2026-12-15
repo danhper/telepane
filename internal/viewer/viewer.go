@@ -1,0 +1,628 @@
+// Package viewer is the local side of an attach session: it connects to a
+// daemon, paints the frames it receives and sends back what the user types.
+package viewer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/danhper/telepane/internal/frame"
+	"github.com/danhper/telepane/internal/wire"
+)
+
+// Timing and limits. They are variables so that tests can shorten them; set
+// them before calling Run.
+var (
+	pingInterval     = 2 * time.Second
+	silenceTimeout   = 6 * time.Second
+	backoffMin       = 100 * time.Millisecond
+	backoffMax       = 2 * time.Second
+	inputMaxAge      = 5 * time.Second
+	inputMaxBytes    = 4 << 10
+	noticeTTL        = 4 * time.Second
+	handshakeTimeout = 10 * time.Second
+	writeTimeout     = 5 * time.Second
+	dialTimeout      = 5 * time.Second
+	outQueueLen      = 256
+)
+
+// Options configures Run.
+type Options struct {
+	Addr     string // daemon address host:port
+	Pane     string // tmux pane id on the remote host, e.g. "%12"
+	Label    string // what to call the remote in notices, e.g. "duvel"
+	ReadOnly bool
+	Host     string // this machine's name, for Hello
+	Version  string
+	Term     Terminal
+	// Dial connects to addr. The default is TCP with a 5 s timeout.
+	Dial func(ctx context.Context, addr string) (net.Conn, error)
+	// Logger receives diagnostics. nil discards them. Input and screen content
+	// are never logged.
+	Logger *slog.Logger
+}
+
+// Run shows the pane until it ends. It returns a short message for the user
+// and a nil error for a normal end, or an error for a fatal condition such as
+// a refusal by the daemon or trouble with the terminal.
+func Run(ctx context.Context, o Options) (message string, err error) {
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.DiscardHandler)
+	}
+	if o.Dial == nil {
+		o.Dial = defaultDial
+	}
+	cols, rows, err := o.Term.Size()
+	if err != nil {
+		return "", fmt.Errorf("terminal size: %w", err)
+	}
+	restore, err := o.Term.MakeRaw()
+	if err != nil {
+		return "", fmt.Errorf("terminal raw mode: %w", err)
+	}
+	p := frame.NewPainter(o.Term, cols, rows)
+	// One deferred function so the order holds on every path, panics included:
+	// the painter leaves the alternate screen before the mode is restored.
+	defer func() {
+		_ = p.Stop()
+		if rerr := restore(); rerr != nil && err == nil {
+			err = fmt.Errorf("restore terminal: %w", rerr)
+		}
+	}()
+	if err := p.Start(); err != nil {
+		return "", fmt.Errorf("terminal: %w", err)
+	}
+	v := &viewer{o: o, log: o.Logger, p: p, cols: cols, rows: rows}
+	return v.run(ctx)
+}
+
+func defaultDial(ctx context.Context, addr string) (net.Conn, error) {
+	d := net.Dialer{Timeout: dialTimeout}
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+type pendingInput struct {
+	at   time.Time
+	data []byte
+}
+
+// outMsg is a message queued for the daemon. at is when the user typed an
+// Input, so that its age survives a requeue.
+type outMsg struct {
+	m  wire.Message
+	at time.Time
+}
+
+type dialResult struct {
+	conn     net.Conn
+	wc       *wire.Conn
+	err      error
+	rejected bool
+	cols     int
+	rows     int
+}
+
+// session is one established connection.
+type session struct {
+	conn net.Conn
+	wc   *wire.Conn
+	msgs chan wire.Message
+	dead chan error
+	out  chan outMsg
+	stop chan struct{}
+	// writerDone is closed when writeLoop has returned; failed is then the
+	// message whose write did not complete, if any.
+	writerDone chan struct{}
+	failed     *outMsg
+
+	seq       uint64
+	gotFrame  bool
+	silence   *time.Timer
+	helloCols int
+	helloRows int
+}
+
+type viewer struct {
+	o   Options
+	log *slog.Logger
+	p   *frame.Painter
+
+	cols, rows int
+	state      *frame.State // per connection; nil until its first frame
+	shown      *frame.State // what is on screen, for repaints
+
+	sess    *session
+	dialing bool
+	dialCh  chan dialResult
+	retry   *time.Timer
+	backoff time.Duration
+
+	connNotice string
+	evNotice   string
+	evTimer    *time.Timer
+
+	pending      []pendingInput
+	pendingBytes int
+	overflow     bool
+
+	runCtx context.Context
+	wg     sync.WaitGroup
+}
+
+var errTerminalClosed = errors.New("terminal closed")
+
+func (v *viewer) run(ctx context.Context) (string, error) {
+	var cancel context.CancelFunc
+	v.runCtx, cancel = context.WithCancel(ctx)
+	done := make(chan struct{})
+	v.dialCh = make(chan dialResult, 1)
+	v.backoff = backoffMin
+	v.retry = time.NewTimer(time.Hour)
+	v.retry.Stop()
+	v.evTimer = time.NewTimer(time.Hour)
+	v.evTimer.Stop()
+	defer func() {
+		close(done)
+		cancel()
+		v.drop("ending")
+		v.wg.Wait()
+		select {
+		case r := <-v.dialCh:
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+		default:
+		}
+		v.retry.Stop()
+		v.evTimer.Stop()
+	}()
+
+	inputCh := make(chan []byte)
+	inputErr := make(chan error, 1)
+	go v.readInput(done, inputCh, inputErr)
+
+	pings := time.NewTicker(pingInterval)
+	defer pings.Stop()
+	resized := v.o.Term.Resized()
+
+	v.connNotice = "connecting to " + v.o.Label + "..."
+	if err := v.refreshNotice(); err != nil {
+		return "", err
+	}
+	v.startDial()
+
+	for {
+		var (
+			msgs    <-chan wire.Message
+			dead    <-chan error
+			silence <-chan time.Time
+		)
+		if s := v.sess; s != nil {
+			msgs, dead, silence = s.msgs, s.dead, s.silence.C
+		}
+		var err error
+		select {
+		case <-ctx.Done():
+			return "detached", nil
+		case chunk := <-inputCh:
+			v.onInput(chunk)
+		case rerr := <-inputErr:
+			v.log.Debug("terminal read ended", "err", rerr)
+			return errTerminalClosed.Error(), nil
+		case <-resized:
+			err = v.onResize()
+		case r := <-v.dialCh:
+			var reject error
+			reject, err = v.onDialed(r)
+			if reject != nil {
+				return "", reject
+			}
+		case <-v.retry.C:
+			v.startDial()
+		case m := <-msgs:
+			var end bool
+			var msg string
+			msg, end, err = v.onMessage(m)
+			if end {
+				return msg, nil
+			}
+		case e := <-dead:
+			v.log.Debug("connection lost", "err", e)
+			v.drop(e.Error())
+		case <-silence:
+			v.log.Debug("daemon silent, reconnecting")
+			v.drop("silence")
+		case <-pings.C:
+			if v.sess != nil {
+				v.send(&wire.Ping{T: time.Now().UnixNano()})
+			}
+		case <-v.evTimer.C:
+			v.evNotice = ""
+			err = v.refreshNotice()
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
+
+// readInput hands what the user types to the loop. It is the one goroutine
+// that can outlive Run, because Term.Read cannot be interrupted; done makes
+// sure it can then no longer affect anything.
+func (v *viewer) readInput(done <-chan struct{}, out chan<- []byte, errc chan<- error) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := v.o.Term.Read(buf)
+		if n > 0 && !v.o.ReadOnly {
+			chunk := append([]byte(nil), buf[:n]...)
+			select {
+			case out <- chunk:
+			case <-done:
+				return
+			}
+		}
+		if err != nil {
+			select {
+			case errc <- err:
+			case <-done:
+			}
+			return
+		}
+	}
+}
+
+func (v *viewer) startDial() {
+	v.dialing = true
+	cols, rows := v.cols, v.rows
+	v.wg.Add(1)
+	go func() {
+		defer v.wg.Done()
+		v.dialCh <- v.dial(cols, rows)
+	}()
+}
+
+func (v *viewer) dial(cols, rows int) dialResult {
+	res := dialResult{cols: cols, rows: rows}
+	conn, err := v.o.Dial(v.runCtx, v.o.Addr)
+	if err != nil {
+		res.err = err
+		return res
+	}
+	// Closing the connection is the only way to interrupt a handshake.
+	stop := context.AfterFunc(v.runCtx, func() { _ = conn.Close() })
+	defer stop()
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
+	wc := wire.NewConn(conn)
+	hello := &wire.Hello{
+		Kind:    wire.KindAttach,
+		Host:    v.o.Host,
+		Version: v.o.Version,
+		Attach: &wire.AttachParams{
+			Pane: v.o.Pane, Cols: cols, Rows: rows, ReadOnly: v.o.ReadOnly,
+		},
+	}
+	ack, err := wire.ClientHandshake(wc, hello)
+	if err != nil {
+		res.err = err
+		if errors.Is(err, wire.ErrRejected) {
+			res.rejected = true
+			if ack != nil && ack.Error != "" {
+				res.err = errors.New(ack.Error)
+			} else {
+				res.err = errors.New("refused by the daemon")
+			}
+		}
+		wc.Close()
+		_ = conn.Close()
+		return res
+	}
+	_ = conn.SetDeadline(time.Time{})
+	// Bound every later write: a daemon that stops reading must not stall the
+	// write loop for ever.
+	wc.SetWriteTimeout(writeTimeout)
+	res.conn, res.wc = conn, wc
+	return res
+}
+
+// onDialed installs a new connection or schedules the next attempt. A non-nil
+// reject ends the viewer.
+func (v *viewer) onDialed(r dialResult) (reject, err error) {
+	v.dialing = false
+	if r.rejected {
+		return r.err, nil
+	}
+	if r.err != nil {
+		v.log.Debug("connect failed", "err", r.err)
+		v.scheduleRetry()
+		return nil, nil
+	}
+	v.backoff = backoffMin
+	s := &session{
+		conn: r.conn, wc: r.wc,
+		msgs:       make(chan wire.Message),
+		dead:       make(chan error, 2),
+		out:        make(chan outMsg, outQueueLen),
+		stop:       make(chan struct{}),
+		writerDone: make(chan struct{}),
+		silence:    time.NewTimer(silenceTimeout),
+		helloCols:  r.cols, helloRows: r.rows,
+	}
+	v.sess = s
+	v.state = nil
+	var swg sync.WaitGroup
+	swg.Add(2)
+	v.wg.Add(2)
+	go func() { defer v.wg.Done(); defer swg.Done(); s.readLoop() }()
+	go func() { defer v.wg.Done(); defer swg.Done(); defer close(s.writerDone); s.writeLoop() }()
+	v.wg.Add(1)
+	go func() {
+		defer v.wg.Done()
+		swg.Wait()
+		s.wc.Close()
+	}()
+	if r.cols != v.cols || r.rows != v.rows {
+		v.send(&wire.Resize{Cols: v.cols, Rows: v.rows})
+	}
+	v.flushPending()
+	return nil, nil
+}
+
+func (s *session) readLoop() {
+	for {
+		m, err := s.wc.Read()
+		if err != nil {
+			s.fail(err)
+			return
+		}
+		select {
+		case s.msgs <- m:
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+func (s *session) writeLoop() {
+	for {
+		select {
+		case m := <-s.out:
+			if err := s.wc.Write(m.m); err != nil {
+				s.failed = &m
+				s.fail(err)
+				return
+			}
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+func (s *session) fail(err error) {
+	select {
+	case s.dead <- err:
+	default:
+	}
+}
+
+func (v *viewer) scheduleRetry() {
+	v.retry.Reset(v.backoff)
+	v.backoff = min(v.backoff*2, backoffMax)
+}
+
+// drop closes the current connection, if any, and schedules a reconnect.
+func (v *viewer) drop(why string) {
+	s := v.sess
+	if s == nil {
+		return
+	}
+	v.log.Debug("dropping connection", "why", why)
+	v.sess = nil
+	v.state = nil
+	close(s.stop)
+	// Closing the connection ends a write in progress at once.
+	_ = s.conn.Close()
+	<-s.writerDone
+	s.silence.Stop()
+	v.pending = append(s.unsentInput(), v.pending...)
+	v.limitPending()
+	if v.runCtx.Err() != nil {
+		return
+	}
+	v.connNotice = "reconnecting to " + v.o.Label + "..."
+	_ = v.refreshNotice() // a failing terminal shows on the next paint
+	v.scheduleRetry()
+}
+
+// unsentInput returns the Inputs that never reached the daemon, oldest first:
+// the one whose write failed, then those still queued. The write loop has
+// ended.
+func (s *session) unsentInput() []pendingInput {
+	var out []pendingInput
+	add := func(m outMsg) {
+		if in, ok := m.m.(*wire.Input); ok {
+			out = append(out, pendingInput{at: m.at, data: in.Data})
+		}
+	}
+	if s.failed != nil {
+		add(*s.failed)
+	}
+	for {
+		select {
+		case m := <-s.out:
+			add(m)
+		default:
+			return out
+		}
+	}
+}
+
+// limitPending enforces the size limit on pending, keeping the oldest input
+// and dropping what does not fit: a hole in the middle would reorder what the
+// user meant.
+func (v *viewer) limitPending() {
+	total := 0
+	for i, p := range v.pending {
+		if total+len(p.data) > inputMaxBytes {
+			v.log.Debug("input dropped while disconnected", "bytes", len(p.data))
+			v.pending = v.pending[:i]
+			v.overflow = true
+			break
+		}
+		total += len(p.data)
+	}
+	v.pendingBytes = total
+}
+
+// send queues m for the daemon. A full queue means the daemon is not reading,
+// so the connection goes and send reports false.
+func (v *viewer) send(m wire.Message) bool { return v.sendAt(m, time.Time{}) }
+
+func (v *viewer) sendAt(m wire.Message, at time.Time) bool {
+	s := v.sess
+	if s == nil {
+		return false
+	}
+	select {
+	case s.out <- outMsg{m: m, at: at}:
+		return true
+	default:
+		v.drop("write queue full")
+		return false
+	}
+}
+
+// sendInput queues p, as typed at p.at, for the daemon.
+func (v *viewer) sendInput(p pendingInput) bool {
+	if v.sess == nil {
+		return false
+	}
+	v.sess.seq++
+	return v.sendAt(&wire.Input{Seq: v.sess.seq, Data: p.data}, p.at)
+}
+
+func (v *viewer) onInput(chunk []byte) {
+	p := pendingInput{at: time.Now(), data: chunk}
+	if v.sess != nil && v.sendInput(p) {
+		return
+	}
+	// Disconnected: keep recent, small amounts only, so that old keystrokes do
+	// not run long after they were typed. A failed send has dropped the
+	// connection and put what it never delivered into pending, ahead of p.
+	if v.overflow || v.pendingBytes+len(chunk) > inputMaxBytes {
+		v.overflow = true
+		v.log.Debug("input dropped while disconnected", "bytes", len(chunk))
+		return
+	}
+	v.pending = append(v.pending, p)
+	v.pendingBytes += len(chunk)
+	v.log.Debug("input queued while disconnected", "bytes", len(chunk))
+}
+
+// flushPending sends the input typed while disconnected, in order. Whatever
+// could not be queued, because the new connection failed again, goes back to
+// pending after what that connection never delivered.
+func (v *viewer) flushPending() {
+	now := time.Now()
+	todo := v.pending
+	v.pending, v.pendingBytes, v.overflow = nil, 0, false
+	for i, p := range todo {
+		if now.Sub(p.at) > inputMaxAge {
+			v.log.Debug("old input dropped", "bytes", len(p.data))
+			continue
+		}
+		if !v.sendInput(p) {
+			v.pending = append(v.pending, todo[i:]...)
+			v.limitPending()
+			return
+		}
+	}
+}
+
+func (v *viewer) onResize() error {
+	cols, rows, err := v.o.Term.Size()
+	if err != nil {
+		v.log.Debug("terminal size", "err", err)
+		return nil
+	}
+	if cols == v.cols && rows == v.rows {
+		return nil
+	}
+	v.cols, v.rows = cols, rows
+	v.p.Resize(cols, rows)
+	var perr error
+	if v.shown != nil {
+		perr = v.p.Paint(v.shown)
+	} else {
+		perr = v.refreshNotice()
+	}
+	if perr != nil {
+		return fmt.Errorf("terminal: %w", perr)
+	}
+	v.send(&wire.Resize{Cols: cols, Rows: rows})
+	return nil
+}
+
+// refreshNotice shows the connection notice, else the daemon's notice, else
+// nothing.
+func (v *viewer) refreshNotice() error {
+	text := v.connNotice
+	if text == "" {
+		text = v.evNotice
+	}
+	if err := v.p.Notice(text); err != nil {
+		return fmt.Errorf("terminal: %w", err)
+	}
+	return nil
+}
+
+// onMessage handles a message from the daemon. end reports that the viewer is
+// done, with msg for the user.
+func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
+	s := v.sess
+	s.silence.Reset(silenceTimeout)
+	switch m := m.(type) {
+	case *wire.Frame:
+		next, aerr := frame.Apply(v.state, m)
+		if aerr != nil {
+			v.log.Debug("frame does not apply", "err", aerr)
+			v.drop("bad frame")
+			return "", false, nil
+		}
+		v.state, v.shown = next, next
+		if perr := v.p.Paint(next); perr != nil {
+			return "", false, fmt.Errorf("terminal: %w", perr)
+		}
+		if !s.gotFrame {
+			s.gotFrame = true
+			v.connNotice = ""
+			if err := v.refreshNotice(); err != nil {
+				return "", false, err
+			}
+		}
+		v.send(&wire.Ack{Frame: m.ID})
+	case *wire.Pong:
+		v.log.Debug("round trip", "rtt", time.Duration(time.Now().UnixNano()-m.T))
+	case *wire.Event:
+		switch m.Kind {
+		case wire.EventExit:
+			if m.Text == "" {
+				return "pane closed", true, nil
+			}
+			return m.Text, true, nil
+		case wire.EventNotice:
+			v.evNotice = m.Text
+			v.evTimer.Reset(noticeTTL)
+			return "", false, v.refreshNotice()
+		case wire.EventBell:
+			if _, werr := v.o.Term.Write([]byte{7}); werr != nil {
+				return "", false, fmt.Errorf("terminal: %w", werr)
+			}
+		}
+	}
+	return "", false, nil
+}
