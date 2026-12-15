@@ -1,6 +1,7 @@
 package tmuxctl
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -110,9 +111,52 @@ func (c *Control) captureRows(ctx context.Context, pane string, rows int) (*Snap
 		if r.Err != nil {
 			return nil, paneError(pane, r.Err)
 		}
-		snap.Lines[y] = []byte(strings.Join(r.Lines, "\n"))
+		snap.Lines[y] = fixOverline([]byte(strings.Join(r.Lines, "\n")))
 	}
 	return &snap.Snapshot, nil
+}
+
+// fixOverline repairs a tmux bug in capture-pane -e. tmux prints two-digit
+// attribute codes as "d:d", which is right for the underline styles (4:2 to
+// 4:5) but turns overline, code 53, into "5:3". A terminal reads that as blink.
+// Seen in tmux 3.8a (grid_string_cells_code). Only SGR parameters are touched,
+// so text such as "15:30" is left alone.
+func fixOverline(row []byte) []byte {
+	if !bytes.Contains(row, []byte("5:3")) {
+		return row
+	}
+	out := make([]byte, 0, len(row))
+	for i := 0; i < len(row); {
+		if row[i] != 0x1b || i+1 >= len(row) || row[i+1] != '[' {
+			out = append(out, row[i])
+			i++
+			continue
+		}
+		// A CSI sequence: parameter and intermediate bytes, then a final byte.
+		end := i + 2
+		for end < len(row) && row[end] >= 0x20 && row[end] <= 0x3f {
+			end++
+		}
+		if end >= len(row) || row[end] != 'm' {
+			out = append(out, row[i])
+			i++
+			continue
+		}
+		out = append(out, 0x1b, '[')
+		for n, param := range bytes.Split(row[i+2:end], []byte{';'}) {
+			if n > 0 {
+				out = append(out, ';')
+			}
+			if string(param) == "5:3" {
+				out = append(out, "53"...)
+			} else {
+				out = append(out, param...)
+			}
+		}
+		out = append(out, 'm')
+		i = end + 1
+	}
+	return out
 }
 
 func paneError(pane string, err error) error {

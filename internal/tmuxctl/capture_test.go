@@ -168,3 +168,25 @@ func TestCaptureMissingPane(t *testing.T) {
 		t.Fatalf("Capture of killed pane = %v", err)
 	}
 }
+
+// tmux 3.8a prints overline as the SGR parameter "5:3" in capture-pane -e,
+// which a terminal reads as blink. Capture repairs it and leaves text alone.
+func TestCaptureRepairsOverline(t *testing.T) {
+	s := tmuxtest.Start(t)
+	pane := s.NewWindow(`printf 'at 15:30 \033[53mover\033[0m \033[1;53mboth\033[0m END'; sleep 600`)
+	s.WaitForText(pane, "END")
+	c := attach(t, s, "main")
+	snap, err := c.Capture(ctxT(t), pane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := string(snap.Lines[0])
+	for _, want := range []string{"at 15:30 ", "\x1b[53mover", "\x1b[1;53mboth"} {
+		if !strings.Contains(row, want) {
+			t.Errorf("row %q lacks %q", row, want)
+		}
+	}
+	if strings.Contains(row, "5:3m") {
+		t.Errorf("row %q still has the broken overline code", row)
+	}
+}

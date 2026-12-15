@@ -67,6 +67,12 @@ on `wire`. `server` depends on `tmuxctl`, `frame`, `wire`. `viewer` depends on
 All of these were checked against tmux 3.8a, by experiment and in its source.
 telepane requires tmux 3.8 or later on a host. The viewer side needs no tmux.
 
+0. **Control mode replies.** A reply block is `%begin t n flags` ... `%end t n
+   flags`. Flags 1 marks a reply to a command this client sent; flags 0 marks
+   blocks from tmux's own queue (the attach command, hooks). After the first
+   failing command in a `cmd ; cmd` request tmux drops the rest and sends no
+   block for them. `display-message -p -t %gone` does not fail for a missing
+   pane; it prints empty values.
 1. **Output notifications are per session.** A control-mode client only receives
    `%output` for panes in windows linked to the session it is attached to
    (`control_write_output`). So each attach session runs its own control client,
@@ -86,11 +92,13 @@ telepane requires tmux 3.8 or later on a host. The viewer side needs no tmux.
    for 232x71. Each row then starts from default attributes.
 4. **Rows are faithful.** `capture-pane -e` keeps 24-bit colour, underline styles
    and colours, strikethrough and OSC 8 hyperlinks. Cells past the last used cell
-   are not emitted; the painter clears to end of line.
+   are not emitted, and a TAB stays a literal TAB, so the painter clears a row
+   before writing it. One tmux bug is repaired on capture: overline (SGR 53) is
+   printed as `5:3`, which terminals read as blink.
 5. **Input is byte-transparent.** `send-keys -t %P -H <hex>...` writes exactly
    those bytes to the pane, including escape sequences, NUL and UTF-8, also when
-   the pane has extended keys on. 4096 bytes per command works; use chunks of at
-   most 1024.
+   the pane has extended keys on. 4096 bytes per command works; telepane sends
+   chunks of at most 512.
 6. **Modes are readable.** `#{pane_private_modes}` lists the DEC private modes the
    program has set (1, 6, 7, 12, 25, 1000, 1002, 1003, 1004, 1005, 1006, 2004,
    2026, 2031). `#{pane_key_mode}` is `VT10x`, `Ext 1` or `Ext 2`. Also

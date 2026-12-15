@@ -57,6 +57,11 @@ type Manager struct {
 	Binary string
 	// ConfigPath is passed to the daemon as --config when not empty.
 	ConfigPath string
+	// EnvPath is the PATH the daemon runs with. Service managers start units
+	// with a minimal PATH that misses tmux and tailscale when they come from
+	// Homebrew, mise, nix and the like, so Install records the PATH of the
+	// shell it was run from.
+	EnvPath string
 	// Run executes external commands.
 	Run Runner
 	// Stdout receives hints and progress lines.
@@ -97,6 +102,7 @@ func New() (*Manager, error) {
 		User:       user,
 		UID:        os.Getuid(),
 		Binary:     exe,
+		EnvPath:    os.Getenv("PATH"),
 		Run:        ExecRunner,
 		Stdout:     os.Stdout,
 	}, nil
@@ -160,9 +166,9 @@ func (m *Manager) Render() (string, error) {
 		return "", err
 	}
 	if m.GOOS == "darwin" {
-		return renderPlist(m.Binary, m.ConfigPath, m.logDir()), nil
+		return renderPlist(m.Binary, m.ConfigPath, m.logDir(), joinPath(m.EnvPath, launchdPath)), nil
 	}
-	return renderUnit(m.Binary, m.ConfigPath), nil
+	return renderUnit(m.Binary, m.ConfigPath, m.EnvPath), nil
 }
 
 // Install writes the service definition, enables it and starts it. Installing
@@ -328,10 +334,30 @@ func firstLine(b []byte) string {
 	return s
 }
 
-func renderUnit(binary, configPath string) string {
+// joinPath concatenates PATH lists, dropping empty and repeated entries.
+func joinPath(lists ...string) string {
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range lists {
+		for _, dir := range strings.Split(list, ":") {
+			if dir == "" || seen[dir] {
+				continue
+			}
+			seen[dir] = true
+			out = append(out, dir)
+		}
+	}
+	return strings.Join(out, ":")
+}
+
+func renderUnit(binary, configPath, envPath string) string {
 	exec := systemdQuote(binary) + " daemon"
 	if configPath != "" {
 		exec += " --config " + systemdQuote(configPath)
+	}
+	env := ""
+	if envPath = joinPath(envPath); envPath != "" {
+		env = "Environment=" + systemdQuote("PATH="+envPath) + "\n"
 	}
 	// A user unit cannot order itself after the system's network-online.target
 	// or tailscaled.service, so the daemon must tolerate Tailscale coming up
@@ -342,12 +368,12 @@ After=network.target
 
 [Service]
 ExecStart=%s
-Restart=on-failure
+%sRestart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=default.target
-`, exec)
+`, exec, env)
 }
 
 func systemdQuote(s string) string {
@@ -355,7 +381,7 @@ func systemdQuote(s string) string {
 	return `"` + r.Replace(s) + `"`
 }
 
-func renderPlist(binary, configPath, logDir string) string {
+func renderPlist(binary, configPath, logDir, envPath string) string {
 	var args bytes.Buffer
 	fmt.Fprintf(&args, "    <string>%s</string>\n    <string>daemon</string>\n", xmlEscape(binary))
 	if configPath != "" {
@@ -386,7 +412,7 @@ func renderPlist(binary, configPath, logDir string) string {
   <string>%s</string>
 </dict>
 </plist>
-`, Label, args.String(), launchdPath, logPath, logPath)
+`, Label, args.String(), xmlEscape(envPath), logPath, logPath)
 }
 
 func xmlEscape(s string) string {

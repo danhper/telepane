@@ -359,3 +359,26 @@ func TestStatusDarwin(t *testing.T) {
 		t.Errorf("%+v", st)
 	}
 }
+
+func TestRecordedPathReachesTheDaemon(t *testing.T) {
+	linux := &Manager{GOOS: "linux", Home: "/home/u", Binary: "/opt/bin/telepane",
+		EnvPath: "/home/u/.local/share/mise/shims::/usr/bin:/home/u/.local/share/mise/shims:/with%percent"}
+	unit, err := linux.Render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ExecStart=\"/opt/bin/telepane\" daemon\nEnvironment=\"PATH=/home/u/.local/share/mise/shims:/usr/bin:/with%%percent\"\nRestart=on-failure\n"
+	if !strings.Contains(unit, want) {
+		t.Fatalf("unit lacks the recorded PATH:\n%s", unit)
+	}
+
+	mac := &Manager{GOOS: "darwin", Home: "/Users/u", Binary: "/opt/bin/telepane", EnvPath: "/nix/bin:/usr/bin"}
+	plist, err := mac.Render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The recorded PATH comes first, then the defaults it does not already have.
+	if !strings.Contains(plist, "<string>/nix/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin:/bin:/usr/sbin:/sbin</string>") {
+		t.Fatalf("plist lacks the merged PATH:\n%s", plist)
+	}
+}
