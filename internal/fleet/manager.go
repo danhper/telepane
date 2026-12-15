@@ -180,6 +180,18 @@ func (m *Manager) refresh(ctx context.Context) {
 			}
 		}
 	}
+	// Entries left in the cache by an earlier run, for hosts that are no
+	// longer peers, would otherwise be listed as offline forever.
+	if cached, err := m.o.Cache.ReadHosts(); err == nil {
+		for _, h := range cached {
+			if _, keep := want[h.Host]; keep {
+				continue
+			}
+			if err := m.o.Cache.RemoveHost(h.Host); err != nil {
+				slog.Warn("fleet: cannot remove host", "host", h.Host, "err", err)
+			}
+		}
+	}
 	for name, addr := range want {
 		if _, have := m.subs[name]; have {
 			continue

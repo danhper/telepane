@@ -172,6 +172,10 @@ func TestManagerExtraHosts(t *testing.T) {
 		return d.DialContext(ctx, "tcp", ts.addr)
 	}
 	cache := &Cache{Dir: t.TempDir()}
+	// An entry left by an earlier run for a host that is no longer a peer.
+	if err := cache.WriteHost(&HostFile{Host: "ghost", Addr: "ghost:4000"}); err != nil {
+		t.Fatal(err)
+	}
 	m := NewManager(ManagerOptions{
 		Hosts: []string{"golf:1234", "hotel", "alpha"}, Port: 4000, Self: "alpha", Cache: cache, Dial: dial,
 		Refresh: time.Hour,
