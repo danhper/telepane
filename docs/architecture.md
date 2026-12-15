@@ -205,7 +205,12 @@ fast sender is slowed down instead of growing the daemon.
 
 Each daemon polls `tmux list-panes -a` (cheap, no control client, so it does not
 count as an attached client) and publishes an `Inventory` to subscribers. It
-subscribes to every peer and writes what it receives under the runtime dir:
+subscribes to every peer and writes what it receives under the runtime dir
+(`$TELEPANE_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/telepane`, else the user cache
+directory: `~/Library/Caches/telepane` on macOS, `~/.cache/telepane` on Linux;
+never the temp dir, whose location depends on `TMPDIR` and so differs between a
+launchd service and an ssh session). Discovery covers the user's own nodes,
+except phones, tablets and TVs (iOS, Android, tvOS), which cannot run a daemon:
 
     <runtime>/hosts/<host>.json          latest inventory and link status
     <runtime>/mirror/<host>/<name>/...   files mirrored from that host
@@ -234,6 +239,11 @@ trusting anything the peer sends, it asks Tailscale who owns the address that
 answered and refuses a peer that is not this user's (or allowed by the
 config). The refusal shows in the host's `error` field. Loopback peers and runs
 without a tailnet are not checked.
+
+The tailnet access policy must also let the daemons reach each other on TCP
+port 29808. `telepane doctor` dials every online peer and says whether the
+connection was refused (no daemon), timed out (probably the policy) or the
+handshake was rejected.
 
 ## Milestones
 

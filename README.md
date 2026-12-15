@@ -43,6 +43,22 @@ telepane doctor            # checks tmux, Tailscale and the daemon
 The daemon listens on the machine's Tailscale address only, and accepts only
 machines that belong to your Tailscale user.
 
+Your tailnet access policy must allow TCP port 29808 between your devices. Many
+policies do by default; some only allow SSH. A rule that allows it between a
+user's own devices looks like this in the `acls` section:
+
+```json
+{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:29808"]}
+```
+
+or like this in `grants`:
+
+```json
+{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:29808"]}
+```
+
+`telepane doctor` reports peers that are online but cannot be reached.
+
 ## Use
 
 ```sh
@@ -91,8 +107,9 @@ include = ["*/panes/*.json", "*/activity/*.jsonl"]
 ## For other tools
 
 The daemon writes what it knows under its runtime directory
-(`$XDG_RUNTIME_DIR/telepane`, or a per-user directory under the system temp
-directory on macOS):
+(`$XDG_RUNTIME_DIR/telepane`, else the user cache directory:
+`~/Library/Caches/telepane` on macOS, `~/.cache/telepane` on Linux; set
+`TELEPANE_RUNTIME_DIR` to choose another):
 
 - `hosts/<host>.json`: that machine's panes and whether it is reachable.
 - `mirror/<host>/<name>/...`: the files that machine mirrors.
