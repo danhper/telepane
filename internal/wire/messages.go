@@ -174,6 +174,10 @@ const (
 	EventNotice    = "notice"
 	EventBell      = "bell"
 	EventClipboard = "clipboard"
+	// EventSynced, in a fleet session, marks the end of the initial batch of
+	// StateFile messages: the subscriber may now drop mirrored files it holds
+	// that were not in the batch.
+	EventSynced = "synced"
 )
 
 // Event is an out-of-band notification from the server to a viewer.

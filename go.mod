@@ -3,6 +3,7 @@ module github.com/danhper/telepane
 go 1.27.5
 
 require (
+	github.com/creack/pty v1.1.24
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/klauspost/compress v1.21.0
 	github.com/pelletier/go-toml/v2 v2.4.3

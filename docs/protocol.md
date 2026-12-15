@@ -91,6 +91,7 @@ The subscriber dials the publisher with `kind: fleet`. The publisher sends:
 |---|---|
 | `Inventory` | Complete list of panes on the publisher. Sent after the handshake and whenever it changes, at most every 200 ms. |
 | `StateFile{channel, path, data, deleted, mod_time}` | One mirrored file changed or was removed. After the handshake every current file is sent once. |
+| `Event{kind: synced}` | Sent once, after that initial batch. The subscriber then removes mirrored files it holds that were not in the batch. |
 
 The subscriber sends `Ping` as above.
 

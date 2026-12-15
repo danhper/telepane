@@ -27,6 +27,23 @@ func TestStartIsIsolated(t *testing.T) {
 	}
 }
 
+func TestAttachClientSizesTheWindow(t *testing.T) {
+	s := Start(t)
+	pane := s.NewSession("desk", 80, 24, "sleep 600")
+	c := s.AttachClient("desk", 100, 31)
+	// One row goes to the status line.
+	s.Eventually("window to take the client's size", func() bool {
+		return s.Display(pane, "#{window_width}x#{window_height}") == "100x30"
+	})
+	c.Resize(90, 21)
+	s.Eventually("window to follow a resize", func() bool {
+		return s.Display(pane, "#{window_width}x#{window_height}") == "90x20"
+	})
+	c.Close()
+	c.Close()
+	s.Eventually("client to detach", func() bool { return s.regularClients() == 0 })
+}
+
 func TestNewSessionSize(t *testing.T) {
 	s := Start(t)
 	pane := s.NewSession("big", 120, 40, "sleep 600")
