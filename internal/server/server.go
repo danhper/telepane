@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/danhper/telepane/internal/config"
@@ -23,6 +24,10 @@ import (
 	"github.com/danhper/telepane/internal/tmuxctl"
 	"github.com/danhper/telepane/internal/wire"
 )
+
+// listenControl, when set, adjusts the listening socket before it is bound.
+// Tests use it to shrink socket buffers, which accepted connections inherit.
+var listenControl func(network, address string, c syscall.RawConn) error
 
 // Timing, variables so that tests can shorten them.
 var (
@@ -301,7 +306,7 @@ func (s *Server) listen(ctx context.Context) (net.Listener, error) {
 			}
 			addr = net.JoinHostPort(ip.String(), strconv.Itoa(s.o.Config.Listen.Port))
 		}
-		var lc net.ListenConfig
+		lc := net.ListenConfig{Control: listenControl}
 		ln, err := lc.Listen(ctx, "tcp", addr)
 		if err == nil {
 			return ln, nil

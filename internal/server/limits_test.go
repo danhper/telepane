@@ -221,6 +221,15 @@ func TestStuckReaderEndsTheSession(t *testing.T) {
 	for _, kind := range []string{wire.KindRPC, wire.KindFleet} {
 		t.Run(kind, func(t *testing.T) {
 			setVar(t, &writeTimeout, 300*time.Millisecond)
+			// A small send buffer on the daemon's side, so that its writes
+			// block after a few kilobytes whatever the system's defaults and
+			// buffer autotuning are. Without it the test depends on how fast
+			// the peer can fill megabytes of buffer.
+			setVar(t, &listenControl, func(_, _ string, rc syscall.RawConn) error {
+				return rc.Control(func(fd uintptr) {
+					_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4096)
+				})
+			})
 			srv := tmuxtest.Start(t)
 			r := start(t, Options{Target: srv.Target, NoAuth: true})
 			stuckReader(t, r.Addr().String(), kind)
