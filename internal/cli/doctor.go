@@ -2,12 +2,15 @@ package cli
 
 import (
 	"errors"
+	"net"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
 	"github.com/danhper/telepane/internal/config"
 	"github.com/danhper/telepane/internal/doctor"
 	"github.com/danhper/telepane/internal/service"
+	"github.com/danhper/telepane/internal/tailnet"
 )
 
 func init() { register(newDoctorCmd) }
@@ -36,6 +39,19 @@ non-zero if any check failed; warnings do not fail it.`,
 			)
 			if m, err := service.New(); err == nil {
 				checks = append(checks, doctor.Service(m))
+			}
+			bin := tailnet.FindBinary()
+			var network tailnet.Network
+			if bin != "" {
+				network = tailnet.NewCLI(bin)
+			}
+			checks = append(checks, doctor.Tailscale(bin, network))
+			if network != nil {
+				addr := ""
+				if cfg.Listen.Addr != "" {
+					addr = net.JoinHostPort(cfg.Listen.Addr, strconv.Itoa(cfg.Listen.Port))
+				}
+				checks = append(checks, doctor.Daemon(network, addr, cfg.Listen.Port, nil))
 			}
 			if doctor.Print(cmd.OutOrStdout(), doctor.Run(cmd.Context(), checks)) {
 				return errors.New("some checks failed")
