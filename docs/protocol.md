@@ -36,7 +36,7 @@ Client to server:
 
 | Message | Meaning |
 |---|---|
-| `Resize{cols, rows}` | The viewer's terminal size. Sent after the handshake and on every change. |
+| `Resize{cols, rows}` | The viewer's terminal size, whenever it differs from the size in the `Hello` or last sent. |
 | `Input{seq, data}` | Raw bytes typed at the viewer. `seq` starts at 1 and increases by one. |
 | `Ack{frame}` | The viewer has painted every frame up to this id. |
 | `Ping{t}` | Liveness and round-trip probe. The server echoes `t` in `Pong`. |
