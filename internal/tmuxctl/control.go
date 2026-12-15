@@ -30,6 +30,11 @@ const (
 	maxNotifyLine = 1 << 10
 	eventBuffer   = 256
 	closeGrace    = 2 * time.Second
+	// maxRequestLine bounds one request line. A frame of the tallest pane a
+	// viewer may ask for is about 50 KiB; input is split well below this.
+	maxRequestLine = 128 << 10
+	// maxQueuedWrite bounds request bytes that tmux has not read yet.
+	maxQueuedWrite = 1 << 20
 )
 
 // Event is a tmux notification other than %output, for example
@@ -60,10 +65,17 @@ type request struct {
 
 // Control is a tmux control-mode client.
 type Control struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
 
-	sendMu sync.Mutex // orders writes and the pending queue together
+	// queue holds request lines for writeLoop, queued their total size.
+	// Both are guarded by mu, together with pending, so that lines are
+	// written in the order of their requests.
+	queue      []string
+	queued     int
+	wake       chan struct{}
+	writerDone chan struct{}
 
 	mu      sync.Mutex
 	pending []*request
@@ -76,6 +88,7 @@ type Control struct {
 	err     error // set before done is closed
 	closing atomic.Bool
 	once    sync.Once
+	aborted sync.Once
 	stderr  *limitedBuffer
 }
 
@@ -94,21 +107,28 @@ func Attach(ctx context.Context, t Target, session string) (*Control, error) {
 		return nil, err
 	}
 	c := &Control{
-		cmd:     cmd,
-		stdin:   stdin,
-		outputs: make(map[string]chan struct{}),
-		heights: make(map[string]int),
-		events:  make(chan Event, eventBuffer),
-		done:    make(chan struct{}),
-		stderr:  &limitedBuffer{max: 4096},
+		cmd:        cmd,
+		stdin:      stdin,
+		stdout:     stdout,
+		wake:       make(chan struct{}, 1),
+		writerDone: make(chan struct{}),
+		outputs:    make(map[string]chan struct{}),
+		heights:    make(map[string]int),
+		events:     make(chan Event, eventBuffer),
+		done:       make(chan struct{}),
+		stderr:     &limitedBuffer{max: 4096},
 	}
 	cmd.Stderr = c.stderr
+	// The server holds duplicates of the client's descriptors; once the
+	// client has exited, do not wait for a stuck server to let go of them.
+	cmd.WaitDelay = closeGrace
 	first := &request{n: 1, attach: true, done: make(chan reply, 1)}
 	c.pending = append(c.pending, first)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("tmuxctl: start tmux: %w", err)
 	}
 	go c.supervise(stdout)
+	go c.writeLoop()
 
 	select {
 	case r := <-first.done:
@@ -316,22 +336,30 @@ func (c *Control) Run(ctx context.Context, cmds ...string) ([]Result, error) {
 	}
 	req := &request{n: len(cmds), done: make(chan reply, 1)}
 	line := strings.Join(cmds, " ; ") + "\n"
+	if len(line) > maxRequestLine {
+		return nil, fmt.Errorf("tmuxctl: request of %d bytes is too long", len(line))
+	}
 
-	c.sendMu.Lock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		c.sendMu.Unlock()
 		return nil, ErrClosed
 	}
+	if c.queued+len(line) > maxQueuedWrite {
+		c.mu.Unlock()
+		// tmux has not read a megabyte of requests: it is stuck. Nothing
+		// sent to it can be trusted to arrive, and nothing it owes can be
+		// trusted to come back, so the client is ended.
+		c.abort()
+		return nil, fmt.Errorf("%w: tmux is not reading its input", ErrClosed)
+	}
 	c.pending = append(c.pending, req)
+	c.queue = append(c.queue, line)
+	c.queued += len(line)
 	c.mu.Unlock()
-	_, werr := io.WriteString(c.stdin, line)
-	c.sendMu.Unlock()
-	if werr != nil {
-		// The request stays queued so alignment holds if tmux is still alive;
-		// otherwise the reader fails it when the client exits.
-		return nil, fmt.Errorf("%w: %v", ErrClosed, werr)
+	select {
+	case c.wake <- struct{}{}:
+	default:
 	}
 
 	select {
@@ -340,6 +368,38 @@ func (c *Control) Run(ctx context.Context, cmds ...string) ([]Result, error) {
 	case <-ctx.Done():
 		// The reader still consumes this request's blocks when they arrive.
 		return nil, ctx.Err()
+	}
+}
+
+// writeLoop is the only writer of tmux's stdin. Requests are written here,
+// not by Run, because tmux reads its stdin only as fast as its server takes
+// commands: once the pipe is full a write blocks for as long as the server is
+// stuck, and Run must still end with its context. A write blocked here ends
+// when the client is aborted or closed.
+func (c *Control) writeLoop() {
+	defer close(c.writerDone)
+	for {
+		select {
+		case <-c.wake:
+		case <-c.done:
+			return
+		}
+		c.mu.Lock()
+		lines := c.queue
+		c.queue = nil
+		c.mu.Unlock()
+		for _, line := range lines {
+			_, err := io.WriteString(c.stdin, line)
+			c.mu.Lock()
+			c.queued -= len(line)
+			c.mu.Unlock()
+			if err != nil {
+				// Closed, or tmux exited: the reader fails every pending
+				// request when the client is gone.
+				c.abort()
+				return
+			}
+		}
 	}
 }
 
@@ -384,11 +444,27 @@ func (c *Control) Close() error {
 		select {
 		case <-c.done:
 		case <-time.After(closeGrace):
-			_ = c.cmd.Process.Kill()
+			c.abort()
 		}
 	})
 	<-c.done
+	c.abort()
+	<-c.writerDone
 	return nil
+}
+
+// abort ends the client without its cooperation or tmux's. The tmux server
+// holds duplicates of the client's stdin and stdout (it reads and writes them
+// directly in control mode), so killing the client process is not enough when
+// the server itself is stuck: a write to stdin would stay blocked and stdout
+// would never reach end of file. Closing our ends of both pipes unblocks the
+// writer and the reader.
+func (c *Control) abort() {
+	c.aborted.Do(func() {
+		_ = c.cmd.Process.Kill()
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+	})
 }
 
 // limitedBuffer keeps the first max bytes written to it.

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -208,4 +210,61 @@ func TestNeverStallsTmux(t *testing.T) {
 	if b <= a {
 		t.Fatalf("counter stuck at %d then %d: tmux stopped reading the pane", a, b)
 	}
+}
+
+// TestStalledServerWriteEnds checks that a request that cannot be written
+// because tmux stopped reading ends with its context, and that later requests
+// do not wait behind it.
+func TestStalledServerWriteEnds(t *testing.T) {
+	s := tmuxtest.Start(t)
+	pid, err := strconv.Atoi(s.Display("main:", "#{pid}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := attach(t, s, "main")
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	// Runs before the server is killed at the end of the test.
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGCONT) })
+
+	// Requests abandoned when their context ends pile up in tmux's stdin; a
+	// request must still end with its context, and once tmux has left a
+	// megabyte unread the client is ended.
+	big := "display-message -p " + strings.Repeat("x", 100_000)
+	for i := 0; ; i++ {
+		begin := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		_, err := c.Run(ctx, big)
+		cancel()
+		if err == nil {
+			t.Fatalf("request %d to a stopped server succeeded", i)
+		}
+		if d := time.Since(begin); d > 2*time.Second {
+			t.Fatalf("request %d took %v", i, d)
+		}
+		if errors.Is(err, tmuxctl.ErrClosed) {
+			break
+		}
+		if i > 20 {
+			t.Fatalf("still accepting requests after %d unread ones", i)
+		}
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client whose write blocked was not ended")
+	}
+	if _, err := c.Run(ctxT(t), "display-message -p x"); !errors.Is(err, tmuxctl.ErrClosed) {
+		t.Fatalf("Run after the client ended = %v, want ErrClosed", err)
+	}
+}
+
+func TestRunRejectsHugeRequest(t *testing.T) {
+	s := tmuxtest.Start(t)
+	c := attach(t, s, "main")
+	if _, err := c.Run(ctxT(t), "display-message -p "+strings.Repeat("x", 200_000)); err == nil {
+		t.Fatal("a 200 kB request was accepted")
+	}
+	run(t, c, "display-message -p still-fine")
 }

@@ -103,6 +103,10 @@ func (t Target) Run(ctx context.Context, args ...string) (string, error) {
 		defer cancel()
 	}
 	cmd := t.Command(ctx, args...)
+	// The tmux client hands its stdout to the server, so when the server is
+	// stuck the pipes stay open after the client is killed: do not wait for
+	// them past ctx for longer than this.
+	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
