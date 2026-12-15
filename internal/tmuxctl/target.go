@@ -49,10 +49,15 @@ func (t Target) binary() string {
 	return "tmux"
 }
 
-// Args returns the full argument list for the tmux binary: socket flags
-// followed by args.
+// Args returns the full argument list for the tmux binary: the UTF-8 flag
+// and socket flags followed by args.
 func (t Target) Args(args ...string) []string {
-	out := make([]string, 0, len(args)+2)
+	// -u makes tmux treat this client as UTF-8 whatever the locale is. A
+	// service started by launchd has no locale set, and tmux then replaces
+	// every byte outside printable ASCII in what it prints, which mangles
+	// captured rows and the separators in list formats.
+	out := make([]string, 0, len(args)+3)
+	out = append(out, "-u")
 	switch {
 	case t.SocketPath != "":
 		out = append(out, "-S", t.SocketPath)

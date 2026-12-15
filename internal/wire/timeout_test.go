@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"crypto/rand"
 	"net"
 	"testing"
 	"time"
@@ -63,10 +64,13 @@ func TestWriteTimesOutOnPeerThatNeverReads(t *testing.T) {
 			errc := make(chan error, 1)
 			go func() {
 				for {
-					// Random-ish data so that zstd cannot shrink it away.
+					// Fresh random data every time: zstd must not be able to
+					// shrink it, neither within a message nor by matching an
+					// earlier one, or the socket buffers never fill up.
 					in := bigInput()
-					for i := range in.Data {
-						in.Data[i] = byte(i * 2654435761 >> 7)
+					if _, err := rand.Read(in.Data); err != nil {
+						errc <- nil
+						return
 					}
 					if err := c.Write(in); err != nil {
 						errc <- err

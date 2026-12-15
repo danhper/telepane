@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/danhper/telepane/internal/frame"
 	"github.com/danhper/telepane/internal/tmuxtest"
@@ -29,9 +30,26 @@ func newSink(t *testing.T, s *tmuxtest.Server, name string, cols, rows int) *sin
 		t.Fatal(err)
 	}
 	pane := s.NewSession(name, cols, rows, fmt.Sprintf("stty raw -echo; exec cat '%s'", fifo))
-	// Opening for write blocks until cat has opened the read end.
-	w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
-	if err != nil {
+	// A blocking open would wait for cat to open the read end, forever if cat
+	// never starts. A non-blocking open fails until then, so poll and, if it
+	// never happens, show what the pane says.
+	var w *os.File
+	opened := false
+	for range 500 {
+		f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			w, opened = f, true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !opened {
+		out, _ := s.TryRun("capture-pane", "-p", "-t", pane)
+		dead, _ := s.TryRun("display-message", "-p", "-t", pane, "#{pane_dead} #{pane_current_command}")
+		t.Fatalf("the sink pane never opened %s; pane state %q, pane shows:\n%s", fifo, dead, out)
+	}
+	// Back to blocking writes: the painter's output must not be cut short.
+	if err := syscall.SetNonblock(int(w.Fd()), false); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { w.Close() })

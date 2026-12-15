@@ -141,8 +141,15 @@ func TestReconnectOverlap(t *testing.T) {
 	if err := old.close(); err != nil {
 		t.Fatalf("ServeAttach: %v", err)
 	}
-	if got := paneSize(s, pane); got != "60x15" || pinOf(s, pane) == "" {
-		t.Fatalf("after the old session ended the pane is %s, pin %q", got, pinOf(s, pane))
+	// The registry settles the window for the remaining holder; look at where
+	// it ends up and that it stays there, not at one instant in between.
+	held := func() bool { return paneSize(s, pane) == "60x15" && pinOf(s, pane) != "" }
+	tmuxtest.Eventually(t, "the remaining session to keep the pane after the old one ended", held)
+	for range 10 {
+		time.Sleep(30 * time.Millisecond)
+		if !held() {
+			t.Fatalf("after the old session ended the pane is %s, pin %q", paneSize(s, pane), pinOf(s, pane))
+		}
 	}
 	// The remaining session still follows its viewer.
 	cur.send(&wire.Resize{Cols: 70, Rows: 18})

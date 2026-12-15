@@ -694,17 +694,33 @@ func TestLatestStateWins(t *testing.T) {
 }
 
 func TestSynchronizedOutput(t *testing.T) {
+	// The program holds each update open for 80 ms plus the time it takes to
+	// start `sleep`, which on a loaded machine is more than the 150 ms after
+	// which a capture is taken regardless. Raise that limit so the test checks
+	// the waiting, not the machine's speed.
+	setTiming(t, &syncMax, 5*time.Second)
 	s := tmuxtest.Start(t)
 	pane := s.NewWindow(`i=0; while :; do i=$((i+1)); ` +
 		`printf '\033[?2026h\033[2J\033[HPART-A'; sleep 0.08; printf '\033[2;1HPART-B %d\033[?2026l' $i; sleep 0.03; done`)
 	s.WaitForText(pane, "PART-B")
 	v := attach(t, s, pane, 40, 10, false)
-	v.waitFrames(9)
-	// Frame 1 is skipped: pinning resizes the pane, and tmux ends a
-	// synchronized update when its pane is resized, so a first frame taken
-	// right after the pin can show the update half drawn. That is tmux's own
-	// state, not a capture taken too early.
-	for i := 1; i < v.frames(); i++ {
+	v.waitFrames(14)
+	// Pinning resizes the pane, and tmux ends a synchronized update when its
+	// pane is resized, so a frame taken right after the resize can show the
+	// update half drawn. That is tmux's own state, not a capture taken too
+	// early. The pin is applied a moment after the session starts, so skip
+	// every frame up to and including the first one at the viewer's size.
+	first := -1
+	for i := 0; i < v.frames(); i++ {
+		if st := v.frame(i).state; st.Cols == 40 && st.Rows == 10 {
+			first = i + 1
+			break
+		}
+	}
+	if first < 0 || v.frames()-first < 5 {
+		t.Fatalf("too few frames at the viewer's size: first at %d of %d", first, v.frames())
+	}
+	for i := first; i < v.frames(); i++ {
 		st := v.frame(i).state
 		var rows []string
 		for _, l := range st.Lines {

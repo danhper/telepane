@@ -38,10 +38,10 @@ func TestArgs(t *testing.T) {
 		t    Target
 		want []string
 	}{
-		{Target{}, []string{"ls"}},
-		{Target{SocketName: "n"}, []string{"-L", "n", "ls"}},
-		{Target{SocketPath: "/p"}, []string{"-S", "/p", "ls"}},
-		{Target{SocketName: "n", SocketPath: "/p"}, []string{"-S", "/p", "ls"}},
+		{Target{}, []string{"-u", "ls"}},
+		{Target{SocketName: "n"}, []string{"-u", "-L", "n", "ls"}},
+		{Target{SocketPath: "/p"}, []string{"-u", "-S", "/p", "ls"}},
+		{Target{SocketName: "n", SocketPath: "/p"}, []string{"-u", "-S", "/p", "ls"}},
 	}
 	for _, c := range cases {
 		if got := c.t.Args("ls"); !reflect.DeepEqual(got, c.want) {
