@@ -73,6 +73,8 @@ type Server struct {
 
 	pub *fleet.Publisher
 
+	lim limiter
+
 	connMu  sync.Mutex
 	conns   map[net.Conn]struct{}
 	closing bool
@@ -362,6 +364,14 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 	}
 	remote := nc.RemoteAddr()
 	log := s.log.With("remote", remote.String())
+	release, ok := s.lim.admit(remote)
+	if !ok {
+		// Over a cap: do no work at all, not even a refusal. The caller closes
+		// the connection.
+		log.Debug("too many connections, dropping")
+		return
+	}
+	defer release()
 	c := wire.NewConn(nc)
 	defer c.Close()
 
@@ -369,9 +379,14 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 	// Identify the caller before reading anything it sent, so that a stranger
 	// cannot make the daemon parse or allocate for its messages.
 	if !s.o.NoAuth {
+		if !s.lim.beginAuth() {
+			log.Debug("too many identity lookups, dropping")
+			return
+		}
 		actx, cancel := context.WithTimeout(ctx, helloTimeout)
-		err := tailnet.Authorize(actx, s.o.Network, s.self, remote, s.o.Config.Peers.AllowUsers)
+		err := tailnet.Authorize(actx, s.lim.identities(s.o.Network), s.self, remote, s.o.Config.Peers.AllowUsers)
 		cancel()
+		s.lim.endAuth()
 		if err != nil {
 			log.Warn("caller refused", "err", err)
 			_ = wire.Reject(c, s.ack(), "not authorized")
@@ -388,6 +403,8 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 		return
 	}
 	_ = nc.SetDeadline(time.Time{})
+	// From here on every write is bounded, whatever the session kind.
+	c.SetWriteTimeout(writeTimeout)
 
 	switch hello.Kind {
 	case wire.KindFleet:
