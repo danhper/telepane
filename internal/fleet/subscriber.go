@@ -1,0 +1,244 @@
+package fleet
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/danhper/telepane/internal/wire"
+)
+
+// DialFunc opens a connection to a peer.
+type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
+
+func defaultDial(ctx context.Context, addr string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+// SubscriberOptions configures a Subscriber.
+type SubscriberOptions struct {
+	// Host is the peer's name, used for cache paths. It must come from
+	// Tailscale or the config, never from what the peer claims.
+	Host string
+	// Addr is the host:port to dial.
+	Addr string
+	// Self is our own host name, sent in Hello.
+	Self    string
+	Version string
+	Cache   *Cache
+	// Dial defaults to a net.Dialer with a 5 s timeout.
+	Dial DialFunc
+}
+
+// Subscriber keeps one fleet session to a peer alive and mirrors what it
+// publishes into the cache.
+type Subscriber struct {
+	o SubscriberOptions
+
+	// Timing, overridable by tests.
+	backoffMin, backoffMax time.Duration
+	pingEvery, deadAfter   time.Duration
+	handshakeTimeout       time.Duration
+
+	hf       HostFile
+	lastRx   atomic.Int64 // unix nanoseconds of the last message received
+	received map[string]bool
+}
+
+// NewSubscriber returns a Subscriber; call Run to start it.
+func NewSubscriber(o SubscriberOptions) *Subscriber {
+	if o.Dial == nil {
+		o.Dial = defaultDial
+	}
+	return &Subscriber{
+		o:                o,
+		backoffMin:       time.Second,
+		backoffMax:       30 * time.Second,
+		pingEvery:        2 * time.Second,
+		deadAfter:        6 * time.Second,
+		handshakeTimeout: 10 * time.Second,
+	}
+}
+
+// Run connects, applies what the peer sends to the cache and reconnects with
+// backoff (1 s doubling to 30 s) whenever the link fails. It returns when ctx
+// ends. While the link is down the host's last panes stay in the cache,
+// marked disconnected.
+func (s *Subscriber) Run(ctx context.Context) error {
+	if err := checkName("host", s.o.Host); err != nil {
+		return err
+	}
+	// Start from what an earlier run left behind, if anything, so that the
+	// last known panes stay visible while the first connection is made.
+	if old, ok := s.o.Cache.readHost(s.o.Host); ok {
+		s.hf = old
+	}
+	s.hf.Host, s.hf.Addr = s.o.Host, s.o.Addr
+	s.hf.Connected = false
+	if s.hf.Panes == nil {
+		s.hf.Panes = []PaneJSON{}
+	}
+
+	backoff := s.backoffMin
+	for ctx.Err() == nil {
+		connected, err := s.session(ctx)
+		if ctx.Err() != nil {
+			s.markDown("")
+			return ctx.Err()
+		}
+		s.markDown(err.Error())
+		if connected {
+			backoff = s.backoffMin
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+		backoff = min(backoff*2, s.backoffMax)
+	}
+	return ctx.Err()
+}
+
+func (s *Subscriber) save() {
+	if s.lastRx.Load() != 0 {
+		s.hf.LastSeen = time.Unix(0, s.lastRx.Load()).Unix()
+	}
+	if err := s.o.Cache.WriteHost(&s.hf); err != nil {
+		slog.Warn("fleet: cannot write host file", "host", s.o.Host, "err", err)
+	}
+}
+
+func (s *Subscriber) markDown(reason string) {
+	s.hf.Connected = false
+	s.hf.Error = reason
+	s.save()
+}
+
+// session runs one connection until it fails. connected reports whether the
+// handshake succeeded.
+func (s *Subscriber) session(ctx context.Context) (connected bool, err error) {
+	dctx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
+	nc, err := s.o.Dial(dctx, s.o.Addr)
+	cancelDial()
+	if err != nil {
+		return false, err
+	}
+	defer nc.Close()
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stop()
+
+	c := wire.NewConn(nc)
+	defer c.Close()
+	_ = nc.SetDeadline(time.Now().Add(s.handshakeTimeout))
+	ack, err := wire.ClientHandshake(c, &wire.Hello{Kind: wire.KindFleet, Host: s.o.Self, Version: s.o.Version})
+	if err != nil {
+		return false, err
+	}
+	_ = nc.SetDeadline(time.Time{})
+	s.lastRx.Store(time.Now().UnixNano())
+
+	s.hf.Connected, s.hf.Error = true, ""
+	if ack.Version != "" {
+		s.hf.Version = ack.Version
+	}
+	if ack.TmuxVersion != "" {
+		s.hf.TmuxVersion = ack.TmuxVersion
+	}
+	s.save()
+	s.received = map[string]bool{}
+
+	var wg sync.WaitGroup
+	pctx, cancelPing := context.WithCancel(ctx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.pinger(pctx, nc, c)
+	}()
+	defer func() {
+		cancelPing()
+		nc.Close()
+		wg.Wait()
+	}()
+
+	for {
+		_ = nc.SetReadDeadline(time.Now().Add(s.deadAfter))
+		m, err := c.Read()
+		if err != nil {
+			if ctx.Err() != nil {
+				return true, ctx.Err()
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return true, fmt.Errorf("no data from %s for %s", s.o.Host, s.deadAfter)
+			}
+			return true, err
+		}
+		s.lastRx.Store(time.Now().UnixNano())
+		s.apply(m)
+	}
+}
+
+func (s *Subscriber) pinger(ctx context.Context, nc net.Conn, c *wire.Conn) {
+	t := time.NewTicker(s.pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		_ = nc.SetWriteDeadline(time.Now().Add(s.deadAfter))
+		if err := c.Write(&wire.Ping{T: time.Now().UnixNano()}); err != nil {
+			// The reader notices the broken link; closing wakes it at once.
+			nc.Close()
+			return
+		}
+	}
+}
+
+func (s *Subscriber) apply(m wire.Message) {
+	switch m := m.(type) {
+	case *wire.Inventory:
+		s.hf.Seq, s.hf.Time = m.Seq, m.Time
+		s.hf.TmuxRunning = m.TmuxRunning
+		s.hf.Panes = panesToJSON(m.Panes)
+		if m.Version != "" {
+			s.hf.Version = m.Version
+		}
+		if m.TmuxVersion != "" {
+			s.hf.TmuxVersion = m.TmuxVersion
+		}
+		s.save()
+	case *wire.StateFile:
+		s.applyFile(m)
+	case *wire.Event:
+		if m.Kind == wire.EventSynced && s.received != nil {
+			s.o.Cache.pruneMirror(s.o.Host, s.received)
+			s.received = nil
+		}
+	}
+}
+
+func (s *Subscriber) applyFile(m *wire.StateFile) {
+	var err error
+	if m.Deleted {
+		err = s.o.Cache.removeMirror(s.o.Host, m.Channel, m.Path)
+	} else {
+		err = s.o.Cache.writeMirror(s.o.Host, m.Channel, m.Path, m.Data, m.ModTime)
+		if err == nil && s.received != nil {
+			s.received[m.Channel+"/"+m.Path] = true
+		}
+	}
+	if err != nil {
+		slog.Warn("fleet: ignoring mirrored file", "host", s.o.Host, "channel", m.Channel, "path", m.Path, "err", err)
+	}
+}
