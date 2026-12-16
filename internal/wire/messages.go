@@ -65,6 +65,9 @@ type AttachParams struct {
 	Rows int    `cbor:"3,keyasint"`
 	// ReadOnly makes the server drop Input and never resize the pane.
 	ReadOnly bool `cbor:"4,keyasint,omitempty"`
+	// Scrollback is the most lines of the pane's history the viewer keeps in
+	// its terminal's scrollback. Zero asks for none.
+	Scrollback int `cbor:"5,keyasint,omitempty"`
 }
 
 // HelloAck is the server's reply to Hello.
@@ -77,6 +80,9 @@ type HelloAck struct {
 	Error       string `cbor:"6,keyasint,omitempty"`
 	// Compress reports that everything after this message is zstd-compressed.
 	Compress bool `cbor:"7,keyasint,omitempty"`
+	// Scrollback reports that the server sends the pane's history, as the
+	// attach parameters asked.
+	Scrollback bool `cbor:"8,keyasint,omitempty"`
 }
 
 // Ping is a liveness and round-trip probe. T is opaque to the receiver.
@@ -166,6 +172,15 @@ type Frame struct {
 	Modes    Modes  `cbor:"7,keyasint"`
 	Title    string `cbor:"8,keyasint,omitempty"`
 	Lines    []Line `cbor:"9,keyasint,omitempty"`
+	// History holds rows that left the top of the pane for its history, oldest
+	// first, each in the format of Line.Data. They follow the last history row
+	// the viewer was sent, and none of them is later than the screen this
+	// frame describes. The viewer appends them to its scrollback before it
+	// paints the frame.
+	History [][]byte `cbor:"10,keyasint,omitempty"`
+	// HistoryReset reports that History does not continue what the viewer
+	// holds: it drops its scrollback first.
+	HistoryReset bool `cbor:"11,keyasint,omitempty"`
 }
 
 // Event kinds.

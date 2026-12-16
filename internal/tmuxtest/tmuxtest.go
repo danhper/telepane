@@ -111,14 +111,23 @@ func (s *Server) CaptureText(pane string) string {
 }
 
 // CaptureRows returns each visible row of a pane with escape sequences, every
-// row captured on its own so that it starts from default attributes. This is
-// the oracle for what a frame row must contain.
+// row captured by its own command so that it starts from default attributes.
+// This is the oracle for what a frame row must contain. The commands go to
+// tmux in one call: the rows are then of one instant, and a comparison that
+// is repeated while it waits costs two processes instead of one per row.
 func (s *Server) CaptureRows(pane string) []string {
 	s.t.Helper()
 	rows := atoi(s.t, s.Display(pane, "#{pane_height}"))
-	out := make([]string, rows)
+	args := make([]string, 0, rows*11)
 	for y := range rows {
-		out[y] = s.Run("capture-pane", "-p", "-e", "-N", "-t", pane, "-S", itoa(y), "-E", itoa(y))
+		if y > 0 {
+			args = append(args, ";")
+		}
+		args = append(args, "capture-pane", "-p", "-e", "-N", "-t", pane, "-S", itoa(y), "-E", itoa(y))
+	}
+	out := strings.Split(s.Run(args...), "\n")
+	if len(out) != rows {
+		s.t.Fatalf("tmuxtest: capturing the %d rows of %s gave %d lines", rows, pane, len(out))
 	}
 	return out
 }

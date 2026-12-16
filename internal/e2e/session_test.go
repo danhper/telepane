@@ -171,11 +171,12 @@ func TestTwoViewers(t *testing.T) {
 	p := newPair(t)
 	rp := p.startAgent(vw, vh)
 	d := startDaemon(t, p.remote, freePort(t), "")
+	// The viewer that attached last has the window, so the order matters:
+	// the small one must not attach before the big one has.
 	big := p.startViewer(d, rp, 100, 30)
+	p.local.WaitForText(big.pane, "fakeagent")
 	small := p.startViewer(d, rp, 80, 24)
-	for _, v := range []*viewer{big, small} {
-		p.local.WaitForText(v.pane, "fakeagent")
-	}
+	p.local.WaitForText(small.pane, "fakeagent")
 
 	typeLocal(p.local, small.pane, "s")
 	tmuxtest.Eventually(t, "pane to take the small viewer's size", func() bool {

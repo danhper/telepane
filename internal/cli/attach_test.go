@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/danhper/telepane/internal/config"
 	"github.com/danhper/telepane/internal/fleet"
+	"github.com/danhper/telepane/internal/tmuxtest"
 )
 
 func TestParseTarget(t *testing.T) {
@@ -108,5 +110,44 @@ func TestAttachRefusesWithoutTerminal(t *testing.T) {
 				t.Fatalf("err = %v, want a not-a-terminal refusal", err)
 			}
 		})
+	}
+}
+
+func TestAttachRejectsABadScrollback(t *testing.T) {
+	for _, n := range []string{"-2", "100001"} {
+		cmd := NewRoot()
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs([]string{"attach", "--scrollback", n, "duvel:%12"})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "--scrollback") {
+			t.Fatalf("--scrollback %s: err = %v, want a refusal that names the flag", n, err)
+		}
+	}
+}
+
+func TestTerminalScrollback(t *testing.T) {
+	// Outside tmux nothing is known about the terminal.
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	if n, in := terminalScrollback(context.Background(), 10000); n != 10000 || in {
+		t.Fatalf("outside tmux: %d, %v; want 10000, false", n, in)
+	}
+
+	// In a tmux pane, more than the pane keeps is never asked for.
+	s := tmuxtest.Start(t)
+	pane := s.NewWindow("sleep 600")
+	t.Setenv("TMUX", s.Target.SocketPath+",1,0")
+	t.Setenv("TMUX_PANE", pane)
+	if n, in := terminalScrollback(context.Background(), 10000); n != 2000 || !in {
+		t.Fatalf("in a pane that keeps 2000 lines: %d, %v; want 2000, true", n, in)
+	}
+	if n, in := terminalScrollback(context.Background(), 500); n != 500 || !in {
+		t.Fatalf("asking for less than the pane keeps: %d, %v; want 500, true", n, in)
+	}
+	// A pane that is gone: still tmux, and the wanted number stands.
+	t.Setenv("TMUX_PANE", "%9999")
+	if n, in := terminalScrollback(context.Background(), 700); n != 700 || !in {
+		t.Fatalf("for a pane tmux does not know: %d, %v; want 700, true", n, in)
 	}
 }

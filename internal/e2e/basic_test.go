@@ -22,8 +22,10 @@ func attached(t *testing.T, flags ...string) (p *pair, d *daemon, rp string, v *
 func TestMirror(t *testing.T) {
 	t.Parallel()
 	p := newPair(t)
-	// 1 KB over a few seconds of generated, coloured text.
-	rp := p.startAgent(vw, vh, "-rate", "2000", "-total", "6000", "-paste")
+	// A second and a half of generated, coloured text. The panes are compared
+	// while it grows, which on a loaded machine only succeeds once it has
+	// stopped, so it must not take a large part of the time allowed.
+	rp := p.startAgent(vw, vh, "-rate", "2000", "-total", "3000", "-paste")
 	d := startDaemon(t, p.remote, freePort(t), "")
 	v := p.startViewer(d, rp, vw, vh)
 	p.eventuallyEqual(rp, v.pane)
@@ -35,9 +37,9 @@ func TestMirror(t *testing.T) {
 	}
 
 	// Keep comparing while the transcript grows, then once it is complete.
-	p.remote.WaitForText(rp, "gen=6000")
+	p.remote.WaitForText(rp, "gen=3000")
 	p.eventuallyEqual(rp, v.pane)
-	if !strings.Contains(p.local.CaptureText(v.pane), "gen=6000") {
+	if !strings.Contains(p.local.CaptureText(v.pane), "gen=3000") {
 		t.Fatalf("local pane is not up to date:\n%s", p.local.CaptureText(v.pane))
 	}
 }

@@ -13,13 +13,16 @@ links that are not perfect:
 - The remote side always sends the newest screen and never a backlog, so a burst
   of output cannot delay what you type.
 - A dropped connection resumes with one screen's worth of data.
+- Scrolling back is local. The remote pane's history is copied into your
+  terminal's own scrollback, so your usual scrolling, search and copy work on
+  it without a round trip.
 - The remote tmux is the screen model, so what you see is what you would see at
   that machine. Any program that works in tmux works here.
 
 Measured over simulated links, with a remote program streaming output: on a
-lossy 120 ms link the echo of a keystroke takes a median of 168 ms through
-telepane, while through a plain byte stream most keystrokes take more than 3 s;
-on a 512 kbit/s link, 94 ms against more than 3 s. On a quiet screen telepane
+lossy 120 ms link the echo of a keystroke takes a median of 160 ms through
+telepane, while through a plain byte stream half the keystrokes take more than
+3 s; on a 512 kbit/s link, 93 ms against more than 3 s. On a quiet screen telepane
 costs a few milliseconds more than a byte stream. A screen that keeps changing
 is sent about 100 times a second on a fast link and less often as the round
 trip grows. See [`docs/benchmark.md`](docs/benchmark.md).
@@ -79,6 +82,26 @@ type in a viewer, the remote pane takes the size of your terminal. If someone
 types at the remote machine, its window goes back to that machine's size until
 you type again.
 
+### Scrollback
+
+What scrolls off the top of the remote pane goes into the scrollback of your
+terminal, as it would for a local program: in tmux, the mouse wheel and copy
+mode work on it as usual. When you attach, the history the pane already has is
+fetched in the background, oldest lines first, so the lines just above the
+screen arrive last.
+
+- A full-screen program (an editor, an agent in full-screen mode) is shown on
+  the terminal's alternate screen, which has no scrollback, here as on the
+  remote.
+- Your scrollback is replaced with the remote pane's history when the remote
+  program clears its history (`clear` does), when you resize the terminal and
+  when the connection is made again. If you ran `attach` in a terminal that
+  already held output, that output is replaced too at that point.
+- `viewer.scrollback` in the config, or `attach --scrollback LINES`, sets how
+  many lines are kept (default 10000, never more than the `history-limit` of
+  the tmux pane the viewer runs in). `0` turns it off: the viewer then stays on
+  the alternate screen and never touches your scrollback.
+
 ## Configuration
 
 `~/.config/telepane/config.toml` is optional. Everything has a default.
@@ -102,6 +125,9 @@ options = ["@pane_role"]     # tmux user options to publish with each pane
 name = "tmux-agents"
 path = "/run/user/1000/tmux-agents"
 include = ["*/panes/*.json", "*/activity/*.jsonl"]
+
+[viewer]
+scrollback = 10000           # lines of a remote pane's history kept locally; 0: none
 ```
 
 `telepane config` prints what is in effect. Restart the service after a change:

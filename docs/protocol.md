@@ -26,8 +26,12 @@ never compressed.
     client -> server   Hello{proto, kind, host, version, compress, attach?}
     server -> client   HelloAck{proto, host, version, tmux_version, ok, error, compress}
 
-`kind` is `attach`, `fleet` or `rpc`. If `ok` is false the server closes after
-the ack. If the ack has `compress: true`, everything the server sends after the
+`kind` is `attach`, `fleet` or `rpc`. `attach` carries the pane, the viewer's
+size, `read_only` and `scrollback`, the most history rows the viewer keeps (zero
+for none). If `ok` is false the server closes after the ack. The ack's
+`scrollback` says whether the server sends history; a server from before
+scrollback existed leaves it out, and the viewer then behaves as if it had asked
+for none. If the ack has `compress: true`, everything the server sends after the
 ack is in the zstd stream. A server refuses a `proto` it does not speak.
 
 ## Attach session
@@ -45,7 +49,7 @@ Server to client:
 
 | Message | Meaning |
 |---|---|
-| `Frame` | Rows that changed since the previous frame, plus cursor, modes and size. `full: true` means every row is present and the viewer must drop its previous state. |
+| `Frame` | Rows that changed since the previous frame, plus cursor, modes and size. `full: true` means every row is present and the viewer must drop its previous state. May carry history rows for the viewer's scrollback. |
 | `Pong{t}` | Reply to `Ping`. |
 | `Event{kind, ...}` | `exit` (pane or session gone, `text` says why), `notice` (text for the user), `bell`, `clipboard` (`data` is the content). |
 
@@ -62,6 +66,30 @@ Rules:
   the viewer asked for. The viewer pads or crops.
 - TCP delivers in order, so the server diffs each frame against the last one it
   sent, not the last one acknowledged.
+
+### Scrollback
+
+When the viewer asked for scrollback, frames carry the rows that left the top
+of the pane for its history:
+
+- `Frame.history` holds rows in the format of a frame row, oldest first. They
+  directly follow the last history row sent on this connection, and none of
+  them was still on the screen the frame describes. The viewer appends them to
+  its terminal's scrollback, then paints the frame.
+- `Frame.history_reset` says that `history` does not continue what the viewer
+  holds. The viewer drops its scrollback, then appends. The first frame of a
+  connection always has it. It may come without rows: the history is empty.
+- A frame that changes nothing on the screen is sent when there is history to
+  carry. It has an id and is acknowledged like any other.
+- The viewer shows a pane that is on its alternate screen (`modes.alt`) on the
+  terminal's alternate screen, and any other pane on the main screen, where the
+  scrollback is. Without scrollback it stays on the alternate screen.
+- A `Resize` from the viewer, also from a read-only one, makes the server start
+  the history over with a reset, 250 ms after the last one: the viewer's
+  terminal has rearranged its scrollback.
+- The server sends at most the number of rows the viewer asked to keep (capped
+  at 100000) after a reset, and resets rather than send more than that to catch
+  up.
 
 ### Pacing (server)
 
@@ -84,12 +112,32 @@ The server keeps the newest state only:
 - A capture identical to the last sent frame sends nothing.
 - If the pane reports synchronized output in progress, the capture is retried on
   the next output or after 20 ms, and taken regardless after 150 ms.
+- History rides on frames under four more limits, so that it cannot delay the
+  screen. At most 128 rows are read from tmux in one request, and one to four
+  requests are made for a frame, more when the frame interval is long. A frame
+  carries history only when the previous frame that did has been acknowledged.
+  A frame carries no more history, in bytes on the wire, than the link is
+  estimated to take in 20 ms, or in 60 ms when the last `Input` is more than
+  2 s old. And history that does not fit one frame is not sent within 200 ms
+  of the last `Input`. While history is left to send and the screen does not
+  change, the acknowledgement of one such frame triggers the next.
+- The estimate of the link: the server remembers the frame acknowledged
+  fastest in the last 30 to 60 s and its size. A frame with history that is
+  `w` bytes larger and was acknowledged `t` later counts as a rate of `w/t`
+  when `t` is at least 5 ms, and the estimate is the highest of the last eight
+  such rates. A frame that showed less than 5 ms doubles the budget for the
+  next one. While history is being sent and no frame of at most 128 bytes was
+  acknowledged for a second, the server sends a frame without rows and without
+  history to measure against; a viewer treats it like any other frame.
+- After a reset caused by the history itself (its rows were cleared, rewritten
+  or overrun), the next one comes no sooner than a second later.
 
 ### Liveness and reconnect
 
 The viewer sends `Ping` every 2 s. If nothing arrives from the server for 6 s it
 closes the connection and reconnects with backoff (100 ms doubling to 2 s). On
-reconnect it sends a fresh `Hello` and receives a full frame. The server treats
+reconnect it sends a fresh `Hello` and receives a full frame, with a history
+reset when it asked for scrollback. The server treats
 a silent client the same way and tears the session down after 15 s.
 
 Input typed while the link is down is kept for at most 5 s and 4 kB and sent

@@ -32,7 +32,15 @@ type Snapshot struct {
 	SessionID   string
 	Zoomed      bool
 	WindowPanes int
-	HistorySize int
+	// HistorySize is the number of rows in the pane's history, and
+	// HistoryLimit the size at which tmux drops the oldest tenth of them.
+	HistorySize  int
+	HistoryLimit int
+	// Probe is the history row at ProbeIndex, counted from the oldest row,
+	// when CaptureProbe asked for one and the history is that long; else
+	// ProbeIndex is -1.
+	Probe      []byte
+	ProbeIndex int
 }
 
 // captureFormat is read with display-message. The title goes last because it
@@ -42,10 +50,10 @@ var captureFormat = strings.Join([]string{
 	"#{cursor_x}", "#{cursor_y}", "#{cursor_flag}", "#{cursor_shape}", "#{cursor_blinking}",
 	"#{pane_key_mode}", "#{keypad_flag}", "#{alternate_on}", "#{synchronized_output_flag}",
 	"#{pane_dead}", "#{window_id}", "#{session_id}", "#{window_zoomed_flag}",
-	"#{window_panes}", "#{history_size}", "#{pane_private_modes}", "#{pane_title}",
+	"#{window_panes}", "#{history_size}", "#{history_limit}", "#{pane_private_modes}", "#{pane_title}",
 }, "|")
 
-const captureFields = 20
+const captureFields = 21
 
 // publicModes are the private modes a viewer mirrors; the rest are handled by
 // other fields or irrelevant to it.
@@ -53,6 +61,16 @@ var publicModes = []int{1, 1000, 1002, 1003, 1004, 1005, 1006, 2004, 2031}
 
 // Capture reads the visible state of pane in one consistent request.
 func (c *Control) Capture(ctx context.Context, pane string) (*Snapshot, error) {
+	return c.CaptureProbe(ctx, pane, -1)
+}
+
+// CaptureProbe is Capture that also reads, in the same request, the history
+// row at index probe, counted from the oldest row (see History). The caller
+// compares it with what it read there before: the size of the history alone
+// does not tell whether its rows moved, because a full history returns to
+// the same size every time tmux drops old rows and as many new ones arrive.
+// A negative probe reads none.
+func (c *Control) CaptureProbe(ctx context.Context, pane string, probe int) (*Snapshot, error) {
 	c.mu.Lock()
 	rows := c.heights[pane]
 	c.mu.Unlock()
@@ -60,7 +78,7 @@ func (c *Control) Capture(ctx context.Context, pane string) (*Snapshot, error) {
 	// A pane that is resized between requests needs one retry with the right
 	// row count; more than a few means it is being resized continuously.
 	for range 4 {
-		snap, err := c.captureRows(ctx, pane, rows)
+		snap, err := c.captureRows(ctx, pane, rows, probe)
 		if err != nil {
 			return nil, err
 		}
@@ -77,12 +95,15 @@ func (c *Control) Capture(ctx context.Context, pane string) (*Snapshot, error) {
 
 // captureRows sends one request for rows rows. The returned snapshot has
 // Lines only if the pane really has that many rows.
-func (c *Control) captureRows(ctx context.Context, pane string, rows int) (*Snapshot, error) {
-	cmds := make([]string, 0, rows+1)
+func (c *Control) captureRows(ctx context.Context, pane string, rows, probe int) (*Snapshot, error) {
+	cmds := make([]string, 0, rows+2)
 	cmds = append(cmds, cmdLine("display-message", "-p", "-t", pane, captureFormat))
 	for y := range rows {
 		cmds = append(cmds, cmdLine("capture-pane", "-p", "-e", "-N", "-t", pane,
 			"-S", strconv.Itoa(y), "-E", strconv.Itoa(y)))
+	}
+	if probe >= 0 {
+		cmds = append(cmds, historyRowCmd(pane, probe))
 	}
 	res, err := c.Run(ctx, cmds...)
 	if err != nil {
@@ -103,15 +124,24 @@ func (c *Control) captureRows(ctx context.Context, pane string, rows int) (*Snap
 	if err != nil {
 		return nil, err
 	}
+	snap.ProbeIndex = -1
 	if snap.Rows != rows {
 		return &snap.Snapshot, nil
 	}
 	snap.Lines = make([][]byte, rows)
-	for y, r := range res[1:] {
+	for y, r := range res[1 : rows+1] {
 		if r.Err != nil {
 			return nil, paneError(pane, r.Err)
 		}
 		snap.Lines[y] = fixOverline([]byte(strings.Join(r.Lines, "\n")))
+	}
+	if probe >= 0 && probe < snap.HistorySize {
+		r := res[rows+1]
+		if r.Err != nil {
+			return nil, paneError(pane, r.Err)
+		}
+		snap.Probe = fixOverline([]byte(strings.Join(r.Lines, "\n")))
+		snap.ProbeIndex = probe
 	}
 	return &snap.Snapshot, nil
 }
@@ -216,7 +246,8 @@ func parseSnapshot(s string) (*parsedSnapshot, error) {
 	sn.Zoomed = f[15] == "1"
 	sn.WindowPanes = num(f[16])
 	sn.HistorySize = num(f[17])
-	for _, m := range strings.Split(f[18], ",") {
+	sn.HistoryLimit = num(f[18])
+	for _, m := range strings.Split(f[19], ",") {
 		if m == "" {
 			continue
 		}
@@ -229,7 +260,7 @@ func parseSnapshot(s string) (*parsedSnapshot, error) {
 		}
 	}
 	slices.Sort(sn.Modes.Private)
-	sn.Title = f[19]
+	sn.Title = f[20]
 	if perr != nil {
 		return nil, perr
 	}
