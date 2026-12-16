@@ -33,7 +33,21 @@ type Config struct {
 	FrameTime time.Duration
 	// NoBaseline measures the telepane path only.
 	NoBaseline bool
+	// ScrollLines is the lines per second of the scroll scenario, in which
+	// the load program stays on the main screen; zero skips it.
+	ScrollLines int
+	// Prefill is how many lines of history the pane of the scroll scenario
+	// has before the viewer attaches. With it the scenario starts typing at
+	// once, while that history is still being fetched.
+	Prefill int
+	// AttachArgs are extra arguments for `telepane attach`.
+	AttachArgs []string
+	// Only, when not empty, names the one scenario to run.
+	Only string
 }
+
+// runs reports whether the scenario called name is to be run.
+func (c Config) runs(name string) bool { return c.Only == "" || c.Only == name }
 
 // kinds are the paths to measure.
 func (c Config) kinds() []Kind {
@@ -57,7 +71,8 @@ func (t tmux) run(args ...string) (string, error) {
 	return strings.TrimRight(string(out), "\n"), nil
 }
 
-func (t tmux) start() error {
+// start starts the server. Its panes keep history rows of history.
+func (t tmux) start(history int) error {
 	if _, err := t.run("-f", "/dev/null", "new-session", "-d", "-s", "keep", "-x", "100", "-y", "30", "sleep 86400"); err != nil {
 		return err
 	}
@@ -65,7 +80,7 @@ func (t tmux) start() error {
 		{"default-shell", "/bin/sh"},
 		{"status", "off"},
 		{"escape-time", "0"},
-		{"history-limit", "2000"},
+		{"history-limit", strconv.Itoa(history)},
 	} {
 		if _, err := t.run("set-option", "-g", o[0], o[1]); err != nil {
 			return err
@@ -94,10 +109,12 @@ func NewRig(cfg Config) (*Rig, error) {
 		tp: tmux{filepath.Join(cfg.Dir, "tp.s")},
 		bl: tmux{filepath.Join(cfg.Dir, "bl.s")},
 	}
-	if err := r.tp.start(); err != nil {
+	// Room for the history the scroll scenario starts with.
+	history := max(2000, cfg.Prefill+1000)
+	if err := r.tp.start(history); err != nil {
 		return nil, err
 	}
-	if err := r.bl.start(); err != nil {
+	if err := r.bl.start(history); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -222,6 +239,11 @@ func (r *Rig) settle() {
 // open creates a remote pane running the load program at rate and attaches the
 // path to it, once the link is idle.
 func (r *Rig) open(kind Kind, rate int) (*instance, error) {
+	return r.openLoad(kind, "-rate "+strconv.Itoa(rate))
+}
+
+// openLoad is open with the load program's flags given.
+func (r *Rig) openLoad(kind Kind, flags string) (*instance, error) {
 	r.settle()
 	r.seq++
 	name := "b" + strconv.Itoa(r.seq)
@@ -229,7 +251,7 @@ func (r *Rig) open(kind Kind, rate int) (*instance, error) {
 	if kind == Baseline {
 		t = r.bl
 	}
-	load := fmt.Sprintf("exec %s -rate %d", r.cfg.Load, rate)
+	load := fmt.Sprintf("exec %s %s", r.cfg.Load, flags)
 	pane, err := t.run("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name, "-x", "100", "-y", "30", load)
 	if err != nil {
 		return nil, err
@@ -246,7 +268,8 @@ func (r *Rig) open(kind Kind, rate int) (*instance, error) {
 	var cmd *exec.Cmd
 	switch kind {
 	case Telepane:
-		cmd = exec.Command(r.cfg.Telepane, "attach", "--addr", r.addr, pane)
+		args := append([]string{"attach", "--addr", r.addr}, r.cfg.AttachArgs...)
+		cmd = exec.Command(r.cfg.Telepane, append(args, pane)...)
 		cmd.Env = r.telepaneEnv()
 	default:
 		sshd, addr, err := startSSHD(r.cfg.Self, t.socket, name)
@@ -348,23 +371,39 @@ func RunProfile(ctx context.Context, cfg Config, p Profile) (*ProfileResult, err
 	ty := NewTypist()
 	res.Interkey = ty.Interkey.String() + " (+/-25%)"
 
-	for _, sc := range []struct {
-		name string
-		rate int
-	}{{"quiet", 0}, {"stream", cfg.Rate}} {
+	scenarios := []struct {
+		name  string
+		rate  int
+		flags string
+	}{
+		{"quiet", 0, "-rate 0"},
+		{"stream", cfg.Rate, "-rate " + strconv.Itoa(cfg.Rate)},
+	}
+	if cfg.ScrollLines > 0 {
+		res.ScrollLines = cfg.ScrollLines
+		scenarios = append(scenarios, struct {
+			name  string
+			rate  int
+			flags string
+		}{"scroll", 0, "-scroll " + strconv.Itoa(cfg.ScrollLines) + " -prefill " + strconv.Itoa(cfg.Prefill)})
+	}
+	for _, sc := range scenarios {
+		if !cfg.runs(sc.name) {
+			continue
+		}
 		s := Scenario{Name: sc.name, RateBytes: sc.rate}
 		for _, k := range cfg.kinds() {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			inst, err := r.open(k, sc.rate)
+			inst, err := r.openLoad(k, sc.flags)
 			if err != nil {
 				return nil, fmt.Errorf("%s/%s: %w", sc.name, k, err)
 			}
 			if inst.size != res.PaneSize {
 				r.logf("[%s] WARNING %s pane is %s, not %s", p.Name, k, inst.size, res.PaneSize)
 			}
-			if sc.rate > 0 {
+			if sc.name != "quiet" && (sc.name != "scroll" || cfg.Prefill == 0) {
 				time.Sleep(3 * time.Second)
 			}
 			pr, err := r.measure(inst, NewTypist(), 'k', cfg.Samples)
@@ -384,7 +423,11 @@ func RunProfile(ctx context.Context, cfg Config, p Profile) (*ProfileResult, err
 	}
 
 	cu := Scenario{Name: "catch-up", RateBytes: cfg.Rate}
-	for range cfg.Reps {
+	reps := cfg.Reps
+	if !cfg.runs(cu.Name) {
+		reps = 0
+	}
+	for range reps {
 		for _, k := range cfg.kinds() {
 			ms, err := r.catchUp(k)
 			if err != nil {
@@ -398,9 +441,11 @@ func RunProfile(ctx context.Context, cfg Config, p Profile) (*ProfileResult, err
 			}
 		}
 	}
-	res.Scenarios = append(res.Scenarios, cu)
+	if reps > 0 {
+		res.Scenarios = append(res.Scenarios, cu)
+	}
 
-	if cfg.FrameTime > 0 {
+	if cfg.FrameTime > 0 && cfg.runs("frames") {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -89,6 +90,10 @@ func runCmd(args []string) error {
 	frameRate := fs.Int("frame-rate", 2_000_000, "repaint rate of the frames scenario in bytes per second")
 	frameTime := fs.Duration("frame-time", 10*time.Second, "how long the frames scenario counts paints; 0 skips it")
 	noBaseline := fs.Bool("no-baseline", false, "measure telepane only, to compare two telepane builds")
+	scrollLines := fs.Int("scroll-lines", 200, "lines per second of the scroll scenario; 0 skips it")
+	prefill := fs.Int("prefill", 0, "lines of history the pane of the scroll scenario has before the viewer attaches; with it typing starts at once")
+	scrollback := fs.Int("scrollback", -1, "pass --scrollback N to telepane attach; negative leaves its default")
+	only := fs.String("only", "", "run only this scenario: quiet, stream, scroll, catch-up or frames")
 	_ = fs.Parse(args)
 	p, err := bench.ProfileByName(*profile)
 	if err != nil {
@@ -110,6 +115,10 @@ func runCmd(args []string) error {
 		Samples: *samples, Warmup: *warmup, Reps: *reps, Rate: *rate, Timeout: *timeout,
 		Log:       os.Stderr,
 		FrameRate: *frameRate, FrameTime: *frameTime, NoBaseline: *noBaseline,
+		ScrollLines: *scrollLines, Prefill: *prefill, Only: *only,
+	}
+	if *scrollback >= 0 {
+		cfg.AttachArgs = []string{"--scrollback", strconv.Itoa(*scrollback)}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

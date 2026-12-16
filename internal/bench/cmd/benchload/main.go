@@ -5,6 +5,13 @@
 // per second. Each repaint is a single write inside a synchronized update
 // (CSI ? 2026 h ... CSI ? 2026 l).
 //
+// With -scroll N it stays on the main screen instead, as a shell or a
+// line-oriented agent does: N new lines per second scroll up from above the
+// input row, and the lines that leave the top go to the terminal's scrollback.
+//
+// -prefill N first prints N lines, so that the pane has a history before
+// anything attaches to it.
+//
 // SIGUSR1 stops the stream and prints a final marker line; the benchmark uses
 // it for the catch-up scenario. With -life D it exits by itself after D, so a
 // pane started on a real machine for `bench probe` cannot be left behind.
@@ -40,24 +47,36 @@ type screen struct {
 
 func main() {
 	rate := flag.Int("rate", 0, "repaint stream in bytes per second; 0 is a quiet screen")
+	scroll := flag.Int("scroll", 0, "stay on the main screen and scroll this many new lines per second through it")
+	prefill := flag.Int("prefill", 0, "with -scroll, print this many lines first")
 	life := flag.Duration("life", 0, "exit after this long; 0 runs until ^C or ^D")
 	flag.Parse()
-	if err := run(*rate, *life); err != nil {
+	if err := run(*rate, *scroll, *prefill, *life); err != nil {
 		fmt.Fprintln(os.Stderr, "benchload:", err)
 		os.Exit(1)
 	}
 }
 
-func run(rate int, life time.Duration) error {
+func run(rate, scroll, prefill int, life time.Duration) error {
 	in, out := os.Stdin, os.Stdout
 	old, err := term.MakeRaw(int(in.Fd()))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = term.Restore(int(in.Fd()), old) }()
-	s := &screen{out: out, stream: rate > 0}
-	s.write("\x1b[?1049h\x1b[2J")
-	defer s.write("\x1b[?1049l")
+	s := &screen{out: out, stream: rate > 0 || scroll > 0}
+	// leave is what puts the terminal back.
+	leave := "\x1b[?1049l"
+	if scroll > 0 {
+		leave = "\r\n"
+		cols, rows := s.size()
+		for n := 1; n <= prefill; n++ {
+			s.write(s.line(cols, rows, n))
+		}
+	} else {
+		s.write("\x1b[?1049h\x1b[2J")
+	}
+	defer s.write(leave)
 	s.mu.Lock()
 	s.echo()
 	s.mu.Unlock()
@@ -66,7 +85,7 @@ func run(rate int, life time.Duration) error {
 			// Holding the lock keeps the stream from writing after the
 			// terminal has been restored.
 			s.mu.Lock()
-			s.write("\x1b[?1049l")
+			s.write(leave)
 			_ = term.Restore(int(in.Fd()), old)
 			os.Exit(0)
 		})
@@ -82,7 +101,10 @@ func run(rate int, life time.Duration) error {
 		s.marker()
 		s.mu.Unlock()
 	}()
-	if rate > 0 {
+	switch {
+	case scroll > 0:
+		go s.scrollLoop(scroll, quit)
+	case rate > 0:
 		go s.streamLoop(rate, quit)
 	}
 	buf := make([]byte, 256)
@@ -169,6 +191,48 @@ func (s *screen) paint(cols, rows, frame int) string {
 	b.WriteString(s.inputRow(cols, rows))
 	b.WriteString("\x1b[?2026l")
 	return b.String()
+}
+
+// line builds one new line of the scroll mode: it replaces the input row,
+// which a line feed then moves up, and the input row is drawn again below.
+func (s *screen) line(cols, rows, n int) string {
+	var b strings.Builder
+	b.WriteString("\x1b[?2026h")
+	fmt.Fprintf(&b, "\x1b[%d;1H\x1b[2K", rows)
+	ws := strings.Fields(words)
+	for x, i := 0, 0; x < cols-1; i++ {
+		w := ws[(n*7+i*5)%len(ws)]
+		if x+len(w) > cols-1 {
+			w = w[:cols-1-x]
+		}
+		fmt.Fprintf(&b, "\x1b[%dm%s ", 31+(n+i)%7, w)
+		x += len(w) + 1
+	}
+	b.WriteString("\x1b[0m\r\n")
+	b.WriteString(s.inputRow(cols, rows))
+	b.WriteString("\x1b[?2026l")
+	return b.String()
+}
+
+// scrollLoop adds perSecond lines a second.
+func (s *screen) scrollLoop(perSecond int, quit <-chan struct{}) {
+	start := time.Now()
+	for n := 1; ; n++ {
+		s.mu.Lock()
+		if !s.stream {
+			s.mu.Unlock()
+			return
+		}
+		cols, rows := s.size()
+		s.write(s.line(cols, rows, n))
+		s.mu.Unlock()
+		due := start.Add(time.Duration(float64(n) / float64(perSecond) * float64(time.Second)))
+		select {
+		case <-quit:
+			return
+		case <-time.After(time.Until(due)):
+		}
+	}
 }
 
 // streamLoop repaints at about rate bytes per second on average: after each write
