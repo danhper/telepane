@@ -116,13 +116,21 @@ The server keeps the newest state only:
   screen. At most 128 rows are read from tmux in one request, and one to four
   requests are made for a frame, more when the frame interval is long. A frame
   carries history only when the previous frame that did has been acknowledged.
-  A frame carries no more history than the link is estimated to take in 20 ms:
-  the estimate is the best, over the last eight frames with history, of the
-  frame's bytes on the wire divided by how much later than the shortest round
-  trip of the last 30 to 60 s it was acknowledged. And history that does not
-  fit one frame is not sent within 200 ms of the viewer's last `Input`. While
-  history is left to send and the screen does not change, the acknowledgement
-  of one such frame triggers the next.
+  A frame carries no more history, in bytes on the wire, than the link is
+  estimated to take in 20 ms, or in 60 ms when the last `Input` is more than
+  2 s old. And history that does not fit one frame is not sent within 200 ms
+  of the last `Input`. While history is left to send and the screen does not
+  change, the acknowledgement of one such frame triggers the next.
+- The estimate of the link: the server remembers the frame acknowledged
+  fastest in the last 30 to 60 s and its size. A frame with history that is
+  `w` bytes larger and was acknowledged `t` later counts as a rate of `w/t`
+  when `t` is at least 5 ms, and the estimate is the highest of the last eight
+  such rates. A frame that showed less than 5 ms doubles the budget for the
+  next one. While history is being sent and no frame of at most 128 bytes was
+  acknowledged for a second, the server sends a frame without rows and without
+  history to measure against; a viewer treats it like any other frame.
+- After a reset caused by the history itself (its rows were cleared, rewritten
+  or overrun), the next one comes no sooner than a second later.
 
 ### Liveness and reconnect
 

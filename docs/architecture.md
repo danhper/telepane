@@ -240,8 +240,8 @@ terminal showed into the scrollback (ED 2 in tmux, else by scrolling a screen).
 
 **Daemon.** The session keeps, per viewer, the index (from the oldest row, see
 fact 10) of the first history row the viewer lacks, and the content of the last
-four rows it sent. Because the size of the history says little (fact 11), every
-read first reads those four rows again:
+eight rows it sent. Because the size of the history says little (fact 11), every
+read first reads those eight rows again:
 
 - They are where they were: the rows after them are new and are sent.
 - They are not: tmux may have dropped old rows. They are looked for one, two,
@@ -250,11 +250,18 @@ read first reads those four rows again:
   was cleared, rewritten or overrun. The next frame tells the viewer to drop
   its scrollback (ED 3) and sends the tail of the history again.
 
-So losing track costs bytes and never leaves the scrollback wrong. A change of
-the pane's size, or of the viewer's terminal, always takes the last path, once
-the size has been still for 250 ms: the remote history was reflowed, and the
-local terminal rearranged its own scrollback in ways the daemon cannot see.
+So losing track costs bytes and does not leave the scrollback wrong. A change
+of the pane's size, or of the viewer's terminal, always takes the last path,
+once the size has been still for 250 ms: the remote history was reflowed, and
+the local terminal rearranged its own scrollback in ways the daemon cannot see.
 So does a new connection.
+
+Starting over begins at the oldest row the viewer keeps, with one exception:
+when the history is within a tenth of its limit, the oldest tenth is skipped.
+Those are the rows tmux drops next, and the eight rows just sent would go with
+them. A program that prints into a full history faster than the link carries
+history moves the rows away again and again; the viewer is then started over
+at most once a second, and gets the complete tail when the output calms down.
 
 A full history returns to the same size whenever tmux dropped rows and as many
 new ones arrived, so the size cannot even say that nothing happened. Every
@@ -273,21 +280,42 @@ and four more limits apply:
   frames are far apart because the round trip is long.
 - Only one frame that carries history is unacknowledged at a time, so history
   never queues ahead of more than one screen update.
-- A frame carries no more history than the link takes in about 20 ms. The
-  daemon measures that: a frame of `w` bytes on the wire, after compression,
-  that was acknowledged `t` later than the shortest recent round trip went
-  through at `w/t` or faster, and the best of the last eight such frames is the
-  estimate. Jitter and lost packets only make `t` longer, so the estimate can
-  be too low on a bad link, never too high, and it rises by itself as larger
-  frames get through.
+- A frame carries no more history than the link takes in about 20 ms, or 60 ms
+  once the viewer has not typed for two seconds. See below for how the daemon
+  knows what the link takes.
 - While the viewer is typing (a keystroke in the last 200 ms), history that
   does not fit one frame stays back. A backlog is therefore sent in the pauses
   of typing; the few rows a command just printed still go at once.
 
+*What the link takes.* The pacer keeps the frame that was acknowledged fastest
+in the last 30 to 60 s, the reference, with its size on the wire. A frame with
+history that is `w` bytes larger and was acknowledged `t` later went through at
+`w/t` or faster, and the best of the last eight such frames is the estimate.
+Jitter and lost packets only make `t` longer, so the estimate errs on the low
+side on a bad link. Three details keep it honest:
+
+- A frame is compared with the reference as it was before the frame's own
+  acknowledgement, never with itself.
+- While only history crosses the link, every frame is large. The session then
+  sends a frame that carries nothing, about 40 bytes, once a second, so that
+  the reference is the link's own round trip.
+- A `t` under 5 ms is no measurement: the frame was not held up in a way that
+  can be told from the round trip, and the next one may carry twice as much.
+  That is how the budget grows on a fast link. A reference that was itself
+  held up makes later frames look faster than they were; when three frames in
+  a row then take more than 40 ms and half the estimated rate, the estimates
+  they disprove are dropped.
+
+Sizes are those on the wire. How well rows compress is not known before they
+are read, so the daemon reads what an earlier ratio suggests, compresses the
+batch on its own, and gives back the rows that would go over the budget.
+
 The history a pane already has when the viewer attaches is sent the same way,
 oldest row first, with frames that change nothing on the screen; the screen is
-live meanwhile. Over the simulated links of the benchmark, 10 000 rows arrive in
-1.2 s (no shaping) to 4.7 s (1 Mbit/s with 2% loss and a 120 ms round trip).
+live meanwhile. Over the simulated links of the benchmark, 10 000 rows of
+coloured text (about 150 kB on the wire) arrive in 1.2 s without shaping, 3 s
+at a 60 ms round trip, 4 s at 120 ms with 2% loss, and 7 to 10 s on the links
+limited to 256 kbit/s, 512 kbit/s and 1 Mbit/s, with nobody typing.
 
 **What is not exact.**
 
@@ -299,6 +327,9 @@ live meanwhile. Over the simulated links of the benchmark, 10 000 rows arrive in
   rows above that part are neither on its screen nor yet in its scrollback.
 - Between a reset and the end of the transfer that follows it, the scrollback
   holds only the oldest part of the history.
+- Rows that all look the same prove nothing when they are read again. Where
+  the last eight rows sent are identical to eight rows a drop of old rows
+  moved into their place, rows can be skipped without a reset.
 
 ## Input
 

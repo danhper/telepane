@@ -6,6 +6,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/danhper/telepane/internal/tmuxctl"
 )
 
@@ -15,7 +17,7 @@ const (
 	maxScrollback = 100_000
 	// anchorRows is how many of the rows sent last are read again with every
 	// request, to prove that the history did not move underneath.
-	anchorRows = 4
+	anchorRows = 8
 	// historyRowsPerRequest bounds the rows read from tmux in one request,
 	// which keeps a request to a few milliseconds of the tmux server's time
 	// (BenchmarkHistory in tmuxctl). maxHistoryRequests bounds the requests
@@ -26,23 +28,52 @@ const (
 	// trimProbes is how many drops of old rows are looked for when the rows
 	// sent last are no longer where they were.
 	trimProbes = 10
+	// restartSpacing is the least time between two resets of the viewer's
+	// scrollback that the history itself caused. A program that prints
+	// faster than the link carries history, into a full history, moves the
+	// rows away before they can be sent: the viewer then gets the tail anew
+	// once per restartSpacing instead of all the time.
+	restartSpacing = time.Second
 
 	// A frame carries no more history than the link takes in about
 	// historyTarget, so that history costs the echo of a keystroke at most
-	// about that much. What the link takes is measured: a frame of w bytes
-	// on the wire that was acknowledged t later than the shortest round trip
-	// went through at w/t or faster. Jitter and lost packets only make t
-	// longer, so the best of the last historySamples frames is the estimate.
-	// It can err on the low side on a link with jitter, never on the high
-	// side, and it grows by itself as larger frames are sent.
-	historyTarget  = 20 * time.Millisecond
-	historySamples = 8
-	// The wire budget before any measurement and its bounds. The lower bound
-	// keeps frames large enough to measure with.
+	// about that much. What the link takes is measured against the frame
+	// that went through fastest lately, the reference: a frame that is w
+	// bytes larger on the wire and was acknowledged t later went through at
+	// w/t or faster. Jitter and lost packets only make t longer, so the best
+	// of the last historySamples such frames is the estimate; it errs on the
+	// low side on a bad link. While only history crosses the link the
+	// session sends an empty frame now and then, so that the reference is a
+	// frame of next to no size.
+	//
+	// A t below historyFloor is no measurement: the frame was not held up in
+	// a way that can be told from the round trip, so the link may take more,
+	// and the next frame may carry twice the history. A reference that was
+	// itself held up makes frames look faster than they were; when
+	// historyDisproof frames in a row then take more than twice
+	// historyTarget and half the estimated rate, the estimates they
+	// disprove are dropped.
+	//
+	// The echo of a keystroke is what the target protects, and a backlog is
+	// not sent while the viewer types at all (historyTypingPause). So once
+	// the viewer has not typed for historyIdleAfter, a frame may take
+	// historyIdleTarget of the link: the first keystroke after that waits for
+	// one such frame at most, and the history arrives three times as fast.
+	historyTarget     = 20 * time.Millisecond
+	historyIdleTarget = 60 * time.Millisecond
+	historyIdleAfter  = 2 * time.Second
+	historyFloor      = 5 * time.Millisecond
+	historySamples    = 8
+	historyDisproof   = 3
+	// historyPatience is how many frames too close in size to the reference
+	// to compare are sent before a larger one is tried.
+	historyPatience = 4
+	// The wire budget before any measurement, which is also the least it
+	// ever is, and its upper bound.
 	initHistoryWire = 600
-	minHistoryWire  = 400
 	maxHistoryWire  = 256 << 10
-	// minSampleWire is the smallest frame taken as a measurement of the link.
+	// minSampleWire is how much larger than the reference a frame must be to
+	// count as a measurement of the link.
 	minSampleWire = 256
 	// maxHistoryBytes bounds the uncompressed history in one frame.
 	maxHistoryBytes = 1 << 20
@@ -85,7 +116,9 @@ func (b historyBatch) empty() bool { return len(b.lines) == 0 && !b.reset }
 // them, what follows is new. If not, it looks for them where a drop of old
 // rows would have put them. If they are nowhere, the viewer is told to drop
 // its scrollback and is sent the tail of the history again. Losing track
-// therefore costs bytes, never correctness.
+// therefore costs bytes, not correctness, with one exception: rows that all
+// look the same prove nothing when they are read again, so a run of identical
+// rows can hide that rows moved.
 type scrollback struct {
 	limit int
 
@@ -98,31 +131,67 @@ type scrollback struct {
 	anchor [][]byte
 	// cols and rows are the pane size next and anchor are valid for.
 	cols, rows int
-	// holdUntil delays the next read after a size change, by resync.
+	// holdUntil delays the next read: after a size change, by resync, and
+	// after a restart that follows another too soon.
 	holdUntil time.Time
 	resync    time.Duration
+	// restarted is when the viewer's scrollback was last started over.
+	restarted time.Time
 	// yieldUntil is until when the backlog stays back for the viewer's
 	// typing; zero when it does not.
 	yieldUntil time.Time
 
 	// carrier is the unacknowledged frame that carries history, zero when
 	// there is none. Only one is in flight at a time, so that history never
-	// queues ahead of more than one screen update. carrierRaw is the size of
-	// its history rows and carrierWire what the frame cost on the wire.
-	carrier     uint64
-	carrierAt   time.Time
-	carrierRaw  int
-	carrierWire int
+	// queues ahead of more than one screen update. carrierWire is what the
+	// frame cost on the wire, carrierBudget the wire budget its history was
+	// cut to, and carrierFull says that the budget, not the backlog, decided
+	// how much history it took.
+	carrier       uint64
+	carrierAt     time.Time
+	carrierWire   int
+	carrierBudget int
+	carrierFull   bool
 	// rates holds the rate, in bytes per second, at which each of the last
-	// carrier frames went through at least.
+	// measured carrier frames went through at least.
 	rates []float64
-	// ratio is the bytes on the wire per byte of history rows, lately.
+	// probeWire is the wire budget used while rates says less: twice the
+	// budget of a frame that showed no delay. unmeasured counts the frames
+	// since the last measurement that could not be compared at all, and
+	// slow the frames in a row that were clearly held up.
+	probeWire  int
+	unmeasured int
+	slow       int
+	// ratio is the compressed size of a byte of history rows, lately, and
+	// avgRow the size of a row. They say how many rows to read for a budget.
 	ratio  float64
 	avgRow int
+	// packer compresses a batch on its own to see what it will cost on the
+	// wire, before it is sent.
+	packer *zstd.Encoder
 }
 
 func newScrollback(limit int) *scrollback {
-	return &scrollback{limit: min(limit, maxScrollback), resync: resyncDelay, ratio: 0.25, avgRow: 80}
+	b := &scrollback{
+		limit: min(limit, maxScrollback), resync: resyncDelay,
+		probeWire: initHistoryWire, ratio: 0.25, avgRow: 80,
+	}
+	// Without the stream's memory of earlier frames a batch compresses a
+	// little worse than it will, which errs on the careful side.
+	b.packer, _ = zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(64<<10),
+		zstd.WithLowerEncoderMem(true),
+	)
+	return b
+}
+
+// close releases what the tracker holds.
+func (b *scrollback) close() {
+	if b.packer != nil {
+		_ = b.packer.Close()
+	}
 }
 
 // invalidate makes the next batch start over: the history may have been
@@ -156,8 +225,8 @@ func (b *scrollback) pending(snap *tmuxctl.Snapshot) bool {
 	return false
 }
 
-// blocked reports that nothing can be collected at now, and why: a carrier
-// frame is unacknowledged, or a size change is being waited out.
+// blocked reports that nothing can be collected at now: a carrier frame is
+// unacknowledged, or a size change or a restart is being waited out.
 func (b *scrollback) blocked(now time.Time) bool {
 	return b.carrier != 0 || now.Before(b.holdUntil)
 }
@@ -183,8 +252,12 @@ func (b *scrollback) collect(ctx context.Context, src historySource, pane string
 		// Further behind than the viewer keeps: skip to the tail.
 		b.synced = false
 	}
-	var out historyBatch
-	budget, spent := b.budget(), 0
+	target := historyTarget
+	if now.Sub(typed) >= historyIdleAfter {
+		target = historyIdleTarget
+	}
+	wire := b.wireBudget(target)
+	budget := min(int(float64(wire)/b.ratio), maxHistoryBytes)
 	b.yieldUntil = time.Time{}
 	if quiet := typed.Add(historyTypingPause); now.Before(quiet) &&
 		(!b.synced || (snap.HistorySize-b.next)*b.avgRow > budget) {
@@ -194,14 +267,19 @@ func (b *scrollback) collect(ctx context.Context, src historySource, pane string
 		b.yieldUntil = quiet
 		return historyBatch{}, nil
 	}
+
+	var out historyBatch
+	// before holds the rows that precede out.lines, for the anchor.
+	before := b.anchor
+	spent := 0
 	for range min(max(requests, 1), maxHistoryRequests) {
-		part, err := b.read(ctx, src, pane, snap, budget-spent)
+		part, err := b.read(ctx, src, pane, snap, now, budget-spent)
 		if err != nil {
 			return historyBatch{}, err
 		}
 		if part.reset {
 			// Whatever was read before belongs to a history that is gone.
-			out, spent = historyBatch{reset: true}, 0
+			out, before, spent = historyBatch{reset: true}, nil, 0
 		}
 		out.lines = append(out.lines, part.lines...)
 		for _, l := range part.lines {
@@ -211,56 +289,78 @@ func (b *scrollback) collect(ctx context.Context, src historySource, pane string
 			break
 		}
 	}
-	b.carrierRaw = spent
+	if len(out.lines) == 0 {
+		return out, nil
+	}
+	// How well these rows compress was a guess. Now that they are here,
+	// measure it, and keep only as many as the link is to take.
+	packed := b.packedSize(out.lines)
+	b.ratio = min(max(b.ratio+(float64(packed)/float64(max(spent, 1))-b.ratio)/4, 0.02), 1)
+	if keep := len(out.lines) * wire / max(packed, 1); packed > wire && keep < len(out.lines) {
+		keep = max(keep, 1)
+		b.next -= len(out.lines) - keep
+		out.lines = out.lines[:keep]
+		b.anchor = tail(before, out.lines)
+	}
+	b.carrierBudget = wire
+	b.carrierFull = b.next < snap.HistorySize
 	return out, nil
 }
 
-// budget is how many bytes of history rows the next frame may carry: what
-// the link is estimated to take in historyTarget, before compression.
-func (b *scrollback) budget() int {
-	wire := float64(initHistoryWire)
+// wireBudget is how many bytes on the wire the history of the next frame may
+// take: what the link is estimated to carry in target.
+func (b *scrollback) wireBudget(target time.Duration) int {
+	wire := float64(b.probeWire)
 	if len(b.rates) > 0 {
-		wire = slices.Max(b.rates) * historyTarget.Seconds()
+		wire = max(wire, slices.Max(b.rates)*target.Seconds())
 	}
-	wire = min(max(wire, minHistoryWire), maxHistoryWire)
-	return min(int(wire/b.ratio), maxHistoryBytes)
+	return int(min(wire, maxHistoryWire))
+}
+
+// packedSize is the size of rows compressed on their own.
+func (b *scrollback) packedSize(rows [][]byte) int {
+	if b.packer == nil {
+		n := 0
+		for _, r := range rows {
+			n += len(r) + 1
+		}
+		return n
+	}
+	return len(b.packer.EncodeAll(bytes.Join(rows, []byte{'\n'}), nil))
 }
 
 // read makes one batch of at most budget bytes, in one request when the
 // rows sent last are where they were.
-func (b *scrollback) read(ctx context.Context, src historySource, pane string, snap *tmuxctl.Snapshot, budget int) (historyBatch, error) {
+func (b *scrollback) read(ctx context.Context, src historySource, pane string, snap *tmuxctl.Snapshot, now time.Time, budget int) (historyBatch, error) {
 	size := snap.HistorySize
 	// One pass reads the new rows. More are needed after rows were found in a
 	// new place, or were not found at all.
 	for range 3 {
 		if !b.synced {
-			return b.restart(ctx, src, pane, snap, budget)
+			return b.restart(ctx, src, pane, snap, now, budget)
 		}
-		if size < b.next {
-			if ok, err := b.relocate(ctx, src, pane, snap); err != nil {
+		if size >= b.next {
+			k := len(b.anchor)
+			n := b.want(size-b.next, budget)
+			res, err := src.History(ctx, pane, span(b.next-k, k+n))
+			if err != nil {
 				return historyBatch{}, err
-			} else if !ok {
-				b.synced = false
 			}
-			continue
+			if stale(res, snap) {
+				return historyBatch{}, nil
+			}
+			if rowsEqual(res.Lines[:k], b.anchor) {
+				lines := res.Lines[k:]
+				b.advance(lines)
+				return historyBatch{lines: lines}, nil
+			}
 		}
-		k := len(b.anchor)
-		n := b.want(size-b.next, budget)
-		res, err := src.History(ctx, pane, span(b.next-k, k+n))
-		if err != nil {
+		switch found, err := b.relocate(ctx, src, pane, snap); {
+		case err != nil:
 			return historyBatch{}, err
-		}
-		if stale(res, snap) {
+		case found == relocateLater:
 			return historyBatch{}, nil
-		}
-		if rowsEqual(res.Lines[:k], b.anchor) {
-			lines := res.Lines[k:]
-			b.advance(lines)
-			return historyBatch{lines: lines}, nil
-		}
-		if ok, err := b.relocate(ctx, src, pane, snap); err != nil {
-			return historyBatch{}, err
-		} else if !ok {
+		case found == relocateLost:
 			b.synced = false
 		}
 	}
@@ -268,9 +368,19 @@ func (b *scrollback) read(ctx context.Context, src historySource, pane string, s
 }
 
 // restart begins again from the tail of the history.
-func (b *scrollback) restart(ctx context.Context, src historySource, pane string, snap *tmuxctl.Snapshot, budget int) (historyBatch, error) {
-	start := max(0, snap.HistorySize-b.limit)
-	n := b.want(snap.HistorySize-start, budget)
+func (b *scrollback) restart(ctx context.Context, src historySource, pane string, snap *tmuxctl.Snapshot, now time.Time, budget int) (historyBatch, error) {
+	if !b.restarted.IsZero() && now.Sub(b.restarted) < restartSpacing {
+		b.holdUntil = b.restarted.Add(restartSpacing)
+		return historyBatch{}, nil
+	}
+	size := snap.HistorySize
+	start := max(0, size-b.limit)
+	// The oldest rows of a full history are the next ones tmux drops. Sending
+	// them first would lose the place as soon as it does.
+	if step := max(snap.HistoryLimit/10, 1); snap.HistoryLimit > 0 && size+step >= snap.HistoryLimit {
+		start = max(start, min(step, size))
+	}
+	n := b.want(size-start, budget)
 	res, err := src.History(ctx, pane, span(start, n))
 	if err != nil {
 		return historyBatch{}, err
@@ -279,19 +389,29 @@ func (b *scrollback) restart(ctx context.Context, src historySource, pane string
 		return historyBatch{}, nil
 	}
 	b.synced = true
+	b.restarted = now
 	b.next = start
 	b.anchor = nil
 	b.advance(res.Lines)
 	return historyBatch{lines: res.Lines, reset: true}, nil
 }
 
+// Outcomes of relocate.
+const (
+	relocateFound = iota
+	// relocateLost: the rows are not where a drop of old rows would have put
+	// them, so the history was cleared or rewritten.
+	relocateLost
+	// relocateLater: the history changed while it was read.
+	relocateLater
+)
+
 // relocate looks for the anchor rows where they would be after tmux dropped
-// old rows one or more times, and moves next there. It reports false when
-// they are not found: the history was cleared or rewritten.
-func (b *scrollback) relocate(ctx context.Context, src historySource, pane string, snap *tmuxctl.Snapshot) (bool, error) {
+// old rows one or more times, and moves next there.
+func (b *scrollback) relocate(ctx context.Context, src historySource, pane string, snap *tmuxctl.Snapshot) (int, error) {
 	k := len(b.anchor)
 	if k == 0 {
-		return false, nil
+		return relocateLost, nil
 	}
 	// tmux drops a tenth of the limit, at least one row, when the history is
 	// full (grid_collect_history).
@@ -309,22 +429,22 @@ func (b *scrollback) relocate(ctx context.Context, src historySource, pane strin
 		indices = append(indices, span(c-k, k)...)
 	}
 	if len(candidates) == 0 {
-		return false, nil
+		return relocateLost, nil
 	}
 	res, err := src.History(ctx, pane, indices)
 	if err != nil {
-		return false, err
+		return relocateLost, err
 	}
 	if stale(res, snap) {
-		return false, nil
+		return relocateLater, nil
 	}
 	for i, c := range candidates {
 		if rowsEqual(res.Lines[i*k:(i+1)*k], b.anchor) {
 			b.next = c
-			return true, nil
+			return relocateFound, nil
 		}
 	}
-	return false, nil
+	return relocateLost, nil
 }
 
 // want is how many of avail rows to read in one request, for budget bytes.
@@ -333,7 +453,7 @@ func (b *scrollback) want(avail, budget int) int {
 	return max(min(n, avail), 0)
 }
 
-// advance records that lines were handed over for sending.
+// advance records that lines were read for sending.
 func (b *scrollback) advance(lines [][]byte) {
 	if len(lines) == 0 {
 		return
@@ -344,12 +464,18 @@ func (b *scrollback) advance(lines [][]byte) {
 		total += len(l)
 	}
 	b.avgRow = (3*b.avgRow + total/len(lines) + 1) / 4
-	keep := append(b.anchor, lines...)
-	keep = keep[max(0, len(keep)-anchorRows):]
-	b.anchor = make([][]byte, len(keep))
-	for i, l := range keep {
-		b.anchor[i] = slices.Clone(l)
+	b.anchor = tail(b.anchor, lines)
+}
+
+// tail returns copies of the last anchorRows rows of before followed by rows.
+func tail(before, rows [][]byte) [][]byte {
+	all := append(slices.Clone(before), rows...)
+	all = all[max(0, len(all)-anchorRows):]
+	out := make([][]byte, len(all))
+	for i, r := range all {
+		out[i] = slices.Clone(r)
 	}
+	return out
 }
 
 // sent records that frame id, wire bytes on the link, took the last batch
@@ -358,31 +484,48 @@ func (b *scrollback) sent(id uint64, now time.Time, wire int) {
 	b.carrier = id
 	b.carrierAt = now
 	b.carrierWire = wire
-	if b.carrierRaw > 0 {
-		// The frame's own rows count as history here, which errs on the
-		// careful side.
-		r := float64(wire) / float64(b.carrierRaw)
-		b.ratio = min(max(b.ratio+(r-b.ratio)/4, 0.01), 2)
-	}
 }
 
-// onAck notes that every frame up to acked was painted. base is the shortest
-// round trip seen on the connection lately. It reports whether history may be
-// collected again.
-func (b *scrollback) onAck(acked uint64, now time.Time, base time.Duration) bool {
+// onAck notes that every frame up to acked was painted. ref is the frame that
+// went through fastest lately, as it was before this acknowledgement: a frame
+// measured against itself would always look free. It reports whether history
+// may be collected again.
+func (b *scrollback) onAck(acked uint64, now time.Time, ref reference) bool {
 	if b.carrier == 0 || acked < b.carrier {
 		return false
 	}
 	b.carrier = 0
-	if b.carrierWire < minSampleWire {
-		// Too small to tell the link's rate from its round trip.
+	comparable := ref.ok && b.carrierWire >= ref.wire+minSampleWire
+	if late := now.Sub(b.carrierAt) - ref.rtt; comparable && late >= historyFloor {
+		rate := float64(b.carrierWire-ref.wire) / late.Seconds()
+		if late > 2*historyTarget && len(b.rates) > 0 && rate < slices.Max(b.rates)/2 {
+			b.slow++
+		} else {
+			b.slow = 0
+		}
+		b.rates = append(b.rates, rate)
+		if len(b.rates) > historySamples {
+			b.rates = b.rates[1:]
+		}
+		if b.slow >= historyDisproof {
+			// The link has not carried what the estimate says for several
+			// frames in a row: keep only what these frames showed.
+			b.rates = slices.Clone(b.rates[len(b.rates)-historyDisproof:])
+			b.slow = 0
+		}
+		b.probeWire, b.unmeasured = initHistoryWire, 0
 		return true
 	}
-	// No frame is acknowledged faster than the viewer can read and paint it.
-	late := max(now.Sub(b.carrierAt)-base, time.Millisecond)
-	b.rates = append(b.rates, float64(b.carrierWire)/late.Seconds())
-	if len(b.rates) > historySamples {
-		b.rates = b.rates[1:]
+	b.slow = 0
+	if !b.carrierFull {
+		// The backlog, not the budget, bounded this frame: that it went
+		// through says nothing about a larger one.
+		return true
+	}
+	b.unmeasured++
+	if comparable || b.unmeasured >= historyPatience {
+		b.probeWire = min(2*b.carrierBudget, maxHistoryWire)
+		b.unmeasured = 0
 	}
 	return true
 }

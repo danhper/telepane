@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -22,7 +23,9 @@ type fakeHistory struct {
 	added int
 	cols  int
 	// pad is appended to every row, to give rows a size.
-	pad   string
+	pad string
+	// text, when set, makes the row with a given number.
+	text  func(n int) string
 	calls int
 	asked int
 	// during runs at the start of every History call, as a program that
@@ -41,6 +44,9 @@ func (f *fakeHistory) add(n int, text ...string) {
 		}
 		f.added++
 		row := fmt.Sprintf("row %d", f.added) + f.pad
+		if f.text != nil {
+			row = f.text(f.added)
+		}
 		if len(text) > 0 {
 			row = text[0]
 		}
@@ -108,7 +114,7 @@ func pump(t *testing.T, sb *scrollback, f *fakeHistory, v *fakeViewer, now *time
 		v.apply(b)
 		if len(b.lines) > 0 {
 			sb.sent(1, *now, 1000)
-			sb.onAck(1, *now, 0)
+			sb.onAck(1, *now, reference{})
 		}
 		if !sb.pending(f.snap(sb)) {
 			return
@@ -190,12 +196,14 @@ func TestScrollbackFollowsRowsThatTmuxDropped(t *testing.T) {
 	if v.resets != 1 {
 		t.Fatalf("%d resets, want none: the rows only moved", v.resets)
 	}
-	// The viewer holds every row ever added, each once.
-	if len(v.rows) != f.added {
-		t.Fatalf("the viewer holds %d rows, want all %d", len(v.rows), f.added)
+	// The viewer holds every row since the first one it was sent, each once.
+	// The history was full when it started, so that was the first row that
+	// was not about to be dropped.
+	if len(v.rows) != f.added-10 {
+		t.Fatalf("the viewer holds %d rows, want %d", len(v.rows), f.added-10)
 	}
 	for i, r := range v.rows {
-		if want := fmt.Sprintf("row %d", i+1); string(r) != want {
+		if want := fmt.Sprintf("row %d", i+11); string(r) != want {
 			t.Fatalf("row %d of the viewer is %q, want %q", i, r, want)
 		}
 	}
@@ -279,10 +287,10 @@ func TestScrollbackSendsOneBatchAtATime(t *testing.T) {
 	if b, _ := sb.collect(context.Background(), f, "%1", f.snap(sb), now, time.Time{}, 1); !b.empty() {
 		t.Fatal("a second batch was collected while the first is unacknowledged")
 	}
-	if sb.onAck(6, now, 0) {
+	if sb.onAck(6, now, reference{}) {
 		t.Fatal("an older acknowledgement released the batch")
 	}
-	if !sb.onAck(7, now, 0) {
+	if !sb.onAck(7, now, reference{}) {
 		t.Fatal("the acknowledgement did not release the batch")
 	}
 	if b, _ := sb.collect(context.Background(), f, "%1", f.snap(sb), now, time.Time{}, 1); len(b.lines) == 0 || b.reset {
@@ -290,58 +298,96 @@ func TestScrollbackSendsOneBatchAtATime(t *testing.T) {
 	}
 }
 
-// fakeLink acknowledges frames as a link of a given rate would.
+// fakeLink acknowledges frames as a link of a given rate would. Rows cost on
+// the wire what they compress to on their own.
 type fakeLink struct {
-	t    *testing.T
-	sb   *scrollback
-	f    *fakeHistory
-	now  time.Time
-	base time.Duration
-	// rate is what the link carries, in bytes per second, and packed how
-	// many bytes on the wire a byte of history takes.
-	rate   float64
-	packed float64
+	t   *testing.T
+	sb  *scrollback
+	p   *pacer
+	f   *fakeHistory
+	now time.Time
+	id  uint64
+	// trip is the round trip of a frame of no size, and rate what the link
+	// carries in bytes per second.
+	trip time.Duration
+	rate float64
+	// bareExtra is how much longer the n-th empty frame takes.
+	bareExtra func(n int) time.Duration
+	bares     int
+	// idle says that the viewer has not typed for a long time. Otherwise it
+	// typed half a second before every frame: no longer typing, still there.
+	idle bool
 }
 
-// send lets the scrollback make one frame and acknowledges it after the time
-// the link needs for it, plus extra. It returns the frame's size on the wire.
+func (l *fakeLink) typed() time.Time {
+	if l.idle {
+		return time.Time{}
+	}
+	return l.now.Add(-500 * time.Millisecond)
+}
+
+// frame sends a frame of wire bytes and acknowledges it after the time the
+// link needs for it, plus extra, the way the session does.
+func (l *fakeLink) frame(wire int, history bool, extra time.Duration) {
+	l.id++
+	l.p.onSend(l.id, l.now, wire)
+	if history {
+		l.sb.sent(l.id, l.now, wire)
+	}
+	l.now = l.now.Add(l.trip + time.Duration(float64(wire)/l.rate*float64(time.Second)) + extra)
+	ref := l.p.ref()
+	l.p.onAck(l.id, l.now)
+	l.sb.onAck(l.id, l.now, ref)
+}
+
+// send lets the scrollback make one frame with history and returns the
+// frame's size on the wire. Like the session, it first sends an empty frame
+// when none was acknowledged lately.
 func (l *fakeLink) send(extra time.Duration) int {
 	l.t.Helper()
-	b, err := l.sb.collect(context.Background(), l.f, "%1", l.f.snap(l.sb), l.now, time.Time{}, maxHistoryRequests)
+	if l.now.Sub(l.p.lightAt) > referenceRefresh {
+		var late time.Duration
+		if l.bareExtra != nil {
+			late = l.bareExtra(l.bares)
+		}
+		l.bares++
+		l.frame(40, false, late)
+	}
+	b, err := l.sb.collect(context.Background(), l.f, "%1", l.f.snap(l.sb), l.now, l.typed(), maxHistoryRequests)
 	if err != nil || len(b.lines) == 0 {
 		l.t.Fatalf("collect = %d rows, %v", len(b.lines), err)
 	}
-	raw := 0
-	for _, r := range b.lines {
-		raw += len(r)
-	}
-	wire := int(float64(raw) * l.packed)
-	l.sb.sent(1, l.now, wire)
-	l.now = l.now.Add(l.base + time.Duration(float64(wire)/l.rate*float64(time.Second)) + extra)
-	l.sb.onAck(1, l.now, l.base)
+	wire := l.sb.packedSize(b.lines)
+	l.frame(wire, true, extra)
 	return wire
 }
 
+// newFakeLink makes a link and a long history of rows that compress to about
+// a third, as coloured program output does.
 func newFakeLink(t *testing.T, rate float64) *fakeLink {
 	f := newFakeHistory(1_000_000)
-	f.pad = strings.Repeat(" word", 40)
-	f.add(400_000)
-	return &fakeLink{
-		t: t, sb: newScrollback(100_000), f: f, now: time.Now(),
-		base: 100 * time.Millisecond, rate: rate, packed: 0.2,
+	f.text = func(n int) string {
+		sum := sha256.Sum256([]byte{byte(n), byte(n >> 8), byte(n >> 16)})
+		return fmt.Sprintf("\x1b[3%dmrow %d\x1b[0m %x some words that repeat on every row", n%8, n, sum[:20])
 	}
+	f.add(400_000)
+	sb := newScrollback(100_000)
+	t.Cleanup(sb.close)
+	return &fakeLink{t: t, sb: sb, p: newPacer(), f: f, now: time.Now(), trip: 100 * time.Millisecond, rate: rate}
 }
 
 func TestScrollbackFillsAFastLink(t *testing.T) {
 	l := newFakeLink(t, 10e6)
+	// The first frame of a session carries the whole screen.
+	l.frame(2500, false, 0)
 	first := l.send(0)
 	var wire int
-	for range 6 {
+	for range 10 {
 		wire = l.send(0)
 	}
-	// All that four requests read, about 100 kB before compression.
-	if want := int(float64(maxHistoryRequests*historyRowsPerRequest*200) * l.packed); wire < want {
-		t.Fatalf("frames went from %d to %d bytes on a link that takes 10 MB/s, want at least %d", first, wire, want)
+	// All that four requests read.
+	if rows := l.sb.next; wire < 10*first || rows < 5*maxHistoryRequests*historyRowsPerRequest {
+		t.Fatalf("frames went from %d to %d bytes on a link that takes 10 MB/s, %d rows in all", first, wire, rows)
 	}
 
 	// Jitter and a lost packet now and then delay a frame of any size. That
@@ -351,48 +397,202 @@ func TestScrollbackFillsAFastLink(t *testing.T) {
 		if i%7 == 0 {
 			extra = 400 * time.Millisecond
 		}
-		if got := l.send(extra); got < wire/2 {
-			t.Fatalf("frame %d on a jittery link was %d bytes, want about the %d from before", i, got, wire)
-		}
+		l.send(extra)
+	}
+	// It makes the estimate careful, never small for long.
+	if got := l.send(0); got < wire/4 {
+		t.Fatalf("after 60 frames on a jittery link a frame is %d bytes, want about the %d from before", got, wire)
 	}
 }
 
 func TestScrollbackSparesAThinLink(t *testing.T) {
-	for name, jitter := range map[string]func(i int) time.Duration{
-		"steady":  func(int) time.Duration { return 0 },
-		"jittery": func(i int) time.Duration { return time.Duration(i%4*15) * time.Millisecond },
+	// 256 kbit/s: 20 ms of it are 640 bytes.
+	const rate = 32_000
+	target := int(rate * historyTarget.Seconds())
+	for name, tc := range map[string]struct {
+		jitter func(i int) time.Duration
+		// mean bounds the average frame once the rate has been found, in
+		// units of the target. Jitter makes the estimate less exact.
+		mean float64
+	}{
+		"steady":  {func(int) time.Duration { return 0 }, 1.5},
+		"jittery": {func(i int) time.Duration { return time.Duration(i%4*15) * time.Millisecond }, 2.5},
 	} {
 		t.Run(name, func(t *testing.T) {
-			// 256 kbit/s: 20 ms of it are 640 bytes.
-			l := newFakeLink(t, 32_000)
-			most := 0
-			for i := range 60 {
-				wire := l.send(jitter(i))
-				if i >= 2 {
-					most = max(most, wire)
+			l := newFakeLink(t, rate)
+			// Empty frames are held up as much as any other, so the first
+			// references are not the link's shortest round trip.
+			l.bareExtra = func(n int) time.Duration { return tc.jitter(n + 2) }
+			// The session starts with a frame that carries the screen and
+			// the first history: nothing to measure against yet.
+			l.frame(2500+l.send0(), true, tc.jitter(0))
+			most, settled := 0, 0
+			for i := 1; i < 100; i++ {
+				wire := l.send(tc.jitter(i))
+				most = max(most, wire)
+				if i >= 20 {
+					settled += wire
 				}
-				if wire < minHistoryWire/2 {
+				if wire < 200 {
 					t.Fatalf("frame %d was %d bytes: history must keep moving", i, wire)
 				}
 			}
-			// The budget is in rows, so a frame goes over by up to a row.
-			if limit := int(l.rate*historyTarget.Seconds()) + 300; most > limit {
-				t.Fatalf("a frame took %d bytes of a link that carries %d in %v", most, limit-300, historyTarget)
+			// Finding the rate costs frames that are too large, never one
+			// that is many times too large.
+			if most > 5*target {
+				t.Fatalf("a frame took %d bytes of a link that carries %d in %v", most, target, historyTarget)
+			}
+			if mean := float64(settled) / 80; mean > tc.mean*float64(target) || mean < 0.8*float64(target) {
+				t.Fatalf("frames average %.0f bytes on a link that carries %d in %v", mean, target, historyTarget)
 			}
 		})
 	}
 }
 
-func TestScrollbackLearnsHowWellHistoryCompresses(t *testing.T) {
-	// Text that packs twenty-fold: far more rows fit the same link.
-	l := newFakeLink(t, 32_000)
-	l.packed = 0.05
-	var wire int
-	for range 30 {
-		wire = l.send(0)
+// send0 collects the history of the session's first frame without sending
+// it, and returns its size on the wire.
+func (l *fakeLink) send0() int {
+	l.t.Helper()
+	b, err := l.sb.collect(context.Background(), l.f, "%1", l.f.snap(l.sb), l.now, l.typed(), 1)
+	if err != nil || !b.reset {
+		l.t.Fatalf("first collect = reset %v, %v", b.reset, err)
 	}
-	if lo, hi := 400, int(l.rate*historyTarget.Seconds())+300; wire < lo || wire > hi {
-		t.Fatalf("frames are %d bytes on the wire, want between %d and %d", wire, lo, hi)
+	return l.sb.packedSize(b.lines)
+}
+
+func TestScrollbackUsesMoreOfAnIdleLink(t *testing.T) {
+	const rate = 32_000
+	mean := func(idle bool) float64 {
+		l := newFakeLink(t, rate)
+		l.idle = idle
+		l.frame(2500+l.send0(), true, 0)
+		total := 0
+		for i := 1; i < 60; i++ {
+			if wire := l.send(0); i >= 20 {
+				total += wire
+			}
+		}
+		return float64(total) / 40
+	}
+	active, idle := mean(false), mean(true)
+	if lo, hi := 2.5*active, 3.6*active; idle < lo || idle > hi {
+		t.Fatalf("frames average %.0f bytes when the viewer is idle and %.0f when it is not, want about three times as much", idle, active)
+	}
+	if most := rate * historyIdleTarget.Seconds() * 1.5; idle > most {
+		t.Fatalf("frames average %.0f bytes on an idle link that carries %.0f in %v", idle, rate*historyIdleTarget.Seconds(), historyIdleTarget)
+	}
+}
+
+func TestScrollbackIsNotFooledByItsOwnFrames(t *testing.T) {
+	// Only frames with history ever cross this link, each about as large as
+	// the last. Measured against one another they would all look free.
+	const rate = 32_000
+	l := newFakeLink(t, rate)
+	l.frame(2500+l.send0(), true, 0)
+	most := 0
+	for range 40 {
+		most = max(most, l.send(0))
+	}
+	if target := int(rate * historyTarget.Seconds()); most > 5*target {
+		t.Fatalf("a frame took %d bytes of a link that carries %d in %v", most, target, historyTarget)
+	}
+}
+
+func TestScrollbackMeasuresWhatRowsCostBeforeSendingThem(t *testing.T) {
+	const rate = 32_000
+	l := newFakeLink(t, rate)
+	// A long run of rows that are all alike packs a hundredfold.
+	l.f.rows, l.f.ids = nil, nil
+	l.f.text = func(int) string { return strings.Repeat("=", 120) }
+	l.f.add(30_000)
+	l.frame(2500+l.send0(), true, 0)
+	for range 40 {
+		l.send(0)
+	}
+	if l.sb.ratio > 0.05 {
+		t.Fatalf("ratio = %.3f after rows that pack a hundredfold", l.sb.ratio)
+	}
+	// Then rows that hardly pack at all: the very next frame must not take
+	// the number of rows the old ones allowed.
+	l.f.text = func(n int) string {
+		var sb strings.Builder
+		for i := range 4 {
+			sum := sha256.Sum256([]byte{byte(n), byte(n >> 8), byte(n >> 16), byte(i)})
+			fmt.Fprintf(&sb, "%x", sum)
+		}
+		return sb.String()
+	}
+	l.f.add(20_000)
+	// Read up to where the new rows begin.
+	for l.sb.next < 30_000 {
+		l.send(0)
+	}
+	target := int(rate * historyTarget.Seconds())
+	for i := range 10 {
+		if wire := l.send(0); wire > 5*target {
+			t.Fatalf("frame %d of rows that do not pack took %d bytes of a link that carries %d in %v", i, wire, target, historyTarget)
+		}
+	}
+}
+
+func TestScrollbackStartsPastTheRowsTmuxDropsNext(t *testing.T) {
+	// A full history: the first tenth goes with the next row that arrives.
+	f, v, now := newFakeHistory(2000), &fakeViewer{}, time.Now()
+	f.add(2000)
+	sb := newScrollback(10_000)
+	b, err := sb.collect(context.Background(), f, "%1", f.snap(sb), now, time.Time{}, 1)
+	if err != nil || !b.reset || len(b.lines) == 0 {
+		t.Fatalf("collect = %d rows, reset %v, %v", len(b.lines), b.reset, err)
+	}
+	if got := string(b.lines[0]); got != "row 201" {
+		t.Fatalf("the first row sent is %q, want row 201: the 200 before it are about to be dropped", got)
+	}
+	v.apply(b)
+	sb.sent(1, now, 1000)
+	sb.onAck(1, now, reference{})
+	// Rows arrive while the viewer catches up; tmux drops the first tenth.
+	f.add(150)
+	pump(t, sb, f, v, &now)
+	if v.resets != 1 {
+		t.Fatalf("%d resets, want 1: the place must survive the drop", v.resets)
+	}
+	wantTail(t, v, f, 1950)
+
+	// A history that is not full is sent from its first row.
+	f2 := newFakeHistory(2000)
+	f2.add(500)
+	sb2 := newScrollback(10_000)
+	b, err = sb2.collect(context.Background(), f2, "%1", f2.snap(sb2), now, time.Time{}, 1)
+	if err != nil || len(b.lines) == 0 || string(b.lines[0]) != "row 1" {
+		t.Fatalf("a history of 500 rows starts with %q, %v", b.lines, err)
+	}
+}
+
+func TestScrollbackDoesNotStartOverAllTheTime(t *testing.T) {
+	// A program that prints faster than history can be sent, into a full
+	// history: every time, the rows sent last are gone before the next ones.
+	f, now := newFakeHistory(100), time.Now()
+	f.add(100)
+	sb := newScrollback(5000)
+	resets := 0
+	start := now
+	for now.Sub(start) < 5*time.Second {
+		b, err := sb.collect(context.Background(), f, "%1", f.snap(sb), now, time.Time{}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.reset {
+			resets++
+		}
+		if len(b.lines) > 0 {
+			sb.sent(1, now, 1000)
+			sb.onAck(1, now, reference{})
+		}
+		f.add(300)
+		now = now.Add(20 * time.Millisecond)
+	}
+	if resets < 3 || resets > 6 {
+		t.Fatalf("%d resets in 5 s of output that cannot be followed, want about one a second", resets)
 	}
 }
 
@@ -409,7 +609,7 @@ func TestScrollbackWaitsForAPauseInTyping(t *testing.T) {
 		v.apply(b)
 		if len(b.lines) > 0 {
 			sb.sent(1, now, 1000)
-			sb.onAck(1, now, 0)
+			sb.onAck(1, now, reference{})
 		}
 		return b
 	}
@@ -435,6 +635,7 @@ func TestScrollbackWaitsForAPauseInTyping(t *testing.T) {
 		t.Fatalf("%d rows sent while typing, want the 3 new ones", len(b.lines))
 	}
 	// A screenful and more does, on a link that is not known to be fast.
+	sb.probeWire = initHistoryWire
 	f.add(2000)
 	typed = now
 	if b := collect(typed); !b.empty() {
@@ -469,7 +670,7 @@ func TestScrollbackTakesMoreRequestsWhenAllowed(t *testing.T) {
 	}
 	// Never more than the limit, whatever the caller allows.
 	sb.sent(1, now, 1000)
-	sb.onAck(1, now, 0)
+	sb.onAck(1, now, reference{})
 	f.calls = 0
 	b, err = sb.collect(context.Background(), f, "%1", f.snap(sb), now, time.Time{}, 50)
 	if err != nil || len(b.lines) != maxHistoryRequests*historyRowsPerRequest || f.calls != maxHistoryRequests {
@@ -496,16 +697,18 @@ func TestScrollbackIgnoresAHistoryThatChangesWhileItIsRead(t *testing.T) {
 	v.apply(b)
 	if len(b.lines) > 0 {
 		sb.sent(1, now, 1000)
-		sb.onAck(1, now, 0)
+		sb.onAck(1, now, reference{})
 	}
 	pump(t, sb, f, v, &now)
+	// The history was nearly full at the start, so the viewer was sent it
+	// from row 11 on.
 	for i, r := range v.rows {
-		if want := fmt.Sprintf("row %d", i+1); string(r) != want {
+		if want := fmt.Sprintf("row %d", i+11); string(r) != want {
 			t.Fatalf("row %d of the viewer is %q, want %q", i, r, want)
 		}
 	}
-	if len(v.rows) != f.added {
-		t.Fatalf("the viewer holds %d rows, want all %d", len(v.rows), f.added)
+	if len(v.rows) != f.added-10 {
+		t.Fatalf("the viewer holds %d rows, want %d", len(v.rows), f.added-10)
 	}
 }
 
@@ -563,7 +766,9 @@ func TestScrollbackRandom(t *testing.T) {
 					t.Fatalf("seed %d step %d: %q follows %q in the viewer", seed, step, v.rows[i], v.rows[i-1])
 				}
 			}
-			if have, most := len(v.rows), min(len(f.rows), keep); have < most && len(v.rows) < len(f.rows) {
+			// All the viewer keeps, but for the rows of a full history that
+			// tmux was about to drop when the viewer was sent it.
+			if have, most := len(v.rows), min(len(f.rows), keep)-max(limit/10, 1); have < most {
 				t.Fatalf("seed %d step %d: the viewer holds %d rows of %d, want at least %d", seed, step, have, len(f.rows), most)
 			}
 		}

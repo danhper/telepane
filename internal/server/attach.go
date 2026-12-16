@@ -46,6 +46,9 @@ const (
 	// historyRetry is how soon the history is read again after a read that
 	// could not be used.
 	historyRetry = 20 * time.Millisecond
+	// referenceRefresh is how old the last frame of no size may be before
+	// another is sent, while history is being sent.
+	referenceRefresh = time.Second
 )
 
 // maxQueuedInput bounds the input a session holds before it stops reading
@@ -163,6 +166,7 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 	}
 	if p.Scrollback > 0 {
 		s.sb = newScrollback(p.Scrollback)
+		defer s.sb.close()
 	}
 	s.timer = time.NewTimer(time.Hour)
 	s.timer.Stop()
@@ -242,6 +246,9 @@ type session struct {
 	histWait bool
 	// typed is when the viewer's input was last passed to the pane.
 	typed time.Time
+	// bareID is the unacknowledged empty frame sent to learn the link's
+	// round trip, zero when there is none.
+	bareID uint64
 	// histDue reports that the attempt timer is armed for history alone: no
 	// capture of the screen is wanted, so a trigger still schedules one at
 	// once instead of waiting for it.
@@ -476,9 +483,12 @@ func (s *session) unschedule() {
 
 func (s *session) absorbAck() {
 	acked, now := s.ackMax.Load(), time.Now()
+	// The reference is read first: the frame being acknowledged must not be
+	// measured against itself.
+	ref := s.pacer.ref()
 	s.pacer.onAck(acked, now)
 	if s.sb != nil {
-		s.sb.onAck(acked, now, s.pacer.base())
+		s.sb.onAck(acked, now, ref)
 	}
 }
 
@@ -553,11 +563,15 @@ func (s *session) attempt() error {
 		Cursor: snap.Cursor, Modes: snap.Modes, Title: snap.Title,
 	}
 	f, changed := frame.Diff(s.last, cur)
-	hist, err := s.history(snap, now)
-	if err != nil {
-		return err
+	// A frame that carries nothing, sent to learn the link's round trip.
+	bare := !changed && s.wantReference(snap, now)
+	var hist historyBatch
+	if !bare {
+		if hist, err = s.history(snap, now); err != nil {
+			return err
+		}
 	}
-	if changed || !hist.empty() {
+	if changed || !hist.empty() || bare {
 		s.nextID++
 		f.ID = s.nextID
 		f.InputSeq = seq
@@ -566,15 +580,38 @@ func (s *session) attempt() error {
 		if err := s.conn.Write(&f); err != nil {
 			return fmt.Errorf("attach: send frame: %w", err)
 		}
-		sent := time.Now()
-		s.pacer.onSend(f.ID, sent)
+		sent, wire := time.Now(), int(s.conn.Written()-before)
+		s.pacer.onSend(f.ID, sent, wire)
 		if len(hist.lines) > 0 {
-			s.sb.sent(f.ID, sent, int(s.conn.Written()-before))
+			s.sb.sent(f.ID, sent, wire)
+		}
+		if bare {
+			s.bareID = f.ID
 		}
 		s.last = cur
 	}
 	s.historyFollowUp(snap, now)
 	return nil
+}
+
+// wantReference reports that an empty frame should go out before more
+// history. History is sized by how much later than a frame of no size its
+// frames are acknowledged. While the viewer types or the screen changes a
+// little, such frames come by themselves; while only history crosses the
+// link, none does, and frames of history measured against one another would
+// all look free.
+func (s *session) wantReference(snap *tmuxctl.Snapshot, now time.Time) bool {
+	b := s.sb
+	if b == nil || b.blocked(now) || !b.pending(snap) {
+		return false
+	}
+	if s.bareID != 0 {
+		if s.ackMax.Load() < s.bareID {
+			return false
+		}
+		s.bareID = 0
+	}
+	return now.Sub(s.pacer.lightAt) > referenceRefresh
 }
 
 // history returns the scrollback rows to send with the frame made from snap.
