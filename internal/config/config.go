@@ -29,6 +29,7 @@ type Config struct {
 	Peers     Peers     `toml:"peers"`
 	Inventory Inventory `toml:"inventory"`
 	Mirror    []Mirror  `toml:"mirror"`
+	Viewer    Viewer    `toml:"viewer"`
 }
 
 // Listen configures the daemon's listener.
@@ -76,11 +77,27 @@ type Mirror struct {
 	Include []string `toml:"include"`
 }
 
+// Viewer configures `telepane attach` on this machine.
+type Viewer struct {
+	// Scrollback is the most lines of a remote pane's history that attach
+	// keeps in the local terminal's scrollback. Zero turns it off: the viewer
+	// then stays on the terminal's alternate screen and leaves its scrollback
+	// alone.
+	Scrollback int `toml:"scrollback"`
+}
+
+// DefaultScrollback is Viewer.Scrollback when the config does not set it.
+const DefaultScrollback = 10_000
+
+// MaxScrollback is the largest Viewer.Scrollback.
+const MaxScrollback = 100_000
+
 // Default returns the configuration used when no file exists.
 func Default() *Config {
 	return &Config{
 		Listen: Listen{Port: wire.DefaultPort},
 		Peers:  Peers{Discover: true},
+		Viewer: Viewer{Scrollback: DefaultScrollback},
 	}
 }
 
@@ -116,6 +133,9 @@ func Load(path string) (*Config, error) {
 func (c *Config) validate() error {
 	if c.Listen.Port <= 0 || c.Listen.Port > 65535 {
 		return fmt.Errorf("listen.port %d is not a valid port", c.Listen.Port)
+	}
+	if c.Viewer.Scrollback < 0 || c.Viewer.Scrollback > MaxScrollback {
+		return fmt.Errorf("viewer.scrollback %d is not between 0 and %d", c.Viewer.Scrollback, MaxScrollback)
 	}
 	seen := map[string]bool{}
 	for i := range c.Mirror {

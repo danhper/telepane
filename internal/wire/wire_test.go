@@ -65,6 +65,15 @@ func samples() []Message {
 			Title:  "title",
 			Lines:  []Line{{Y: 0, Data: []byte("\x1b[31mab\x1b[39m")}, {Y: 1}},
 		},
+		&Frame{
+			ID: 4, Cols: 3, Rows: 2, HistoryReset: true,
+			History: [][]byte{[]byte("\x1b[1mold\x1b[0m"), {}, []byte("row")},
+		},
+		&Hello{
+			Proto: ProtoVersion, Kind: KindAttach, Compress: true,
+			Attach: &AttachParams{Pane: "%1", Cols: 80, Rows: 24, ReadOnly: true, Scrollback: 5000},
+		},
+		&HelloAck{Proto: ProtoVersion, OK: true, Scrollback: true},
 		&Event{Kind: EventExit, Text: "pane closed"},
 		&Inventory{Host: "h", Seq: 2, Time: 5, TmuxRunning: true, Panes: []Pane{{ID: "%1", Session: "main", Cols: 80, Rows: 24, Options: map[string]string{"@pane_role": "sidebar"}}}},
 		&StateFile{Channel: "c", Path: "a/b.json", Data: []byte("{}"), ModTime: 1},
@@ -158,11 +167,17 @@ func TestRepeatedRowsCompressAcrossFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := sink.Len()
+	if got := c.Written(); got != uint64(first) || first == 0 {
+		t.Fatalf("Written = %d after %d bytes reached the stream", got, first)
+	}
 	// The second frame is the first scrolled by one row: every row moved.
 	if err := c.Write(frame(2, 1)); err != nil {
 		t.Fatal(err)
 	}
 	second := sink.Len() - first
+	if got := c.Written(); got != uint64(first+second) {
+		t.Fatalf("Written = %d after %d bytes reached the stream", got, first+second)
+	}
 	if second*5 > first {
 		t.Fatalf("scrolled frame took %d bytes, first frame %d: rows did not compress across frames", second, first)
 	}

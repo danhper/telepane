@@ -34,6 +34,9 @@ type Conn struct {
 	writeTimeout atomic.Int64
 	closed       atomic.Bool
 
+	// written counts the bytes handed to the stream, after compression.
+	written atomic.Uint64
+
 	wmu  sync.Mutex
 	bw   *bufio.Writer
 	enc  *zstd.Encoder
@@ -46,12 +49,28 @@ type Conn struct {
 // NewConn wraps a byte stream, normally a net.Conn. Closing the stream is the
 // caller's job.
 func NewConn(rw io.ReadWriter) *Conn {
-	return &Conn{
-		raw: rw,
-		bw:  bufio.NewWriterSize(rw, 32<<10),
-		br:  bufio.NewReaderSize(rw, 32<<10),
-	}
+	c := &Conn{raw: rw, br: bufio.NewReaderSize(rw, 32<<10)}
+	c.bw = bufio.NewWriterSize(countingWriter{rw, &c.written}, 32<<10)
+	return c
 }
+
+// countingWriter adds what it writes to n.
+type countingWriter struct {
+	w io.Writer
+	n *atomic.Uint64
+}
+
+func (c countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n.Add(uint64(max(n, 0)))
+	return n, err
+}
+
+// Written is the number of bytes written to the stream so far: what the
+// messages cost on the link, after compression. The difference around a Write
+// is the cost of that message, give or take one that another goroutine wrote
+// at the same time.
+func (c *Conn) Written() uint64 { return c.written.Load() }
 
 // ErrClosed is returned by Write after Close.
 var ErrClosed = errors.New("wire: connection closed")

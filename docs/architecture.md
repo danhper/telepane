@@ -12,6 +12,8 @@ over Tailscale. tmux stays the thing that owns sessions on every machine.
   local tmux pane) that shows one remote pane and forwards input to it.
 - **Frame**: the full visible state of a pane at one instant: one byte string per
   row, plus cursor and input modes.
+- **History**: the rows tmux keeps of what scrolled off the top of a pane.
+- **Scrollback**: what the viewer's terminal keeps of what scrolled off its top.
 
 ## Why tmux is the screen model
 
@@ -60,8 +62,11 @@ on `wire`. `server` depends on `tmuxctl`, `frame`, `wire`. `viewer` depends on
 5. The viewer reads raw bytes from its terminal and sends them as `Input`. The
    daemon injects them with `send-keys -H`, after leaving any mode the pane is
    in (see Input).
-6. If the connection drops, the viewer reconnects and gets one full frame. There
-   is no other session state to resume.
+6. Rows that leave the top of the remote pane for its history travel with the
+   frames, and the viewer puts them in its terminal's scrollback (see
+   Scrollback).
+7. If the connection drops, the viewer reconnects and gets one full frame, and
+   the pane's history again. There is no other session state to resume.
 
 ## tmux facts the design relies on
 
@@ -121,6 +126,26 @@ telepane requires tmux 3.8 or later on a host. The viewer side needs no tmux.
    `#{synchronized_output_flag}` is 1 the program is mid-redraw; skip that capture
    and wait for the next output (with a timeout so a stuck flag cannot freeze the
    viewer).
+
+10. **History rows can be addressed from the oldest one.** `capture-pane -S`
+    counts history rows back from the screen, so a row's number changes with
+    every row that scrolls. But `-S` and `-E` expand formats when the command
+    runs: `-S '#{e|-:N,#{history_size}}'` is row N counted from the oldest,
+    whatever scrolled since the request was written.
+11. **`#{history_size}` is not a counter.** It grows by one per row that scrolls
+    off. When it reaches `#{history_limit}` (fixed when the pane is created)
+    tmux drops the oldest tenth of the limit, at least one row, and goes on
+    (`grid_collect_history`). ED 3, which `clear` sends, and `clear-history`
+    set it to zero. A change of width reflows the history into another number
+    of rows, and a change of height moves rows between history and screen.
+    While the pane is on its alternate screen the history stays as it was and
+    can still be read.
+12. **A terminal keeps a row as scrollback when it scrolls off the top of the
+    main screen**, and in no other way. A line feed in the last row does that
+    in every terminal, also with autowrap off. The alternate screen has no
+    scrollback. ED 3 drops the scrollback and leaves the screen alone. ED 2
+    makes tmux (`scroll-on-clear`, on by default) move the rows in use to the
+    history before it erases them; other terminals differ.
 
 ## Sizing
 
@@ -191,6 +216,121 @@ restored. The viewer then shows the pane at whatever size it has, cropped or
 padded. A resize only records the wanted size; the next viewer input pins the
 window again.
 
+## Scrollback
+
+A program on a pane's main screen (a shell, an agent in its line-oriented mode)
+relies on the terminal to keep what scrolls off. The viewer makes its own
+terminal do that for the remote pane: the remote pane's history ends up in the
+local terminal's scrollback. Scrolling, searching and copying are then the
+local terminal's own, with no round trip, and keep working while the link is
+down.
+
+**Viewer.** A terminal only keeps what scrolls off its main screen, so the
+viewer follows the pane: on the terminal's alternate screen while the pane is
+on its own, on the main screen otherwise. Frames are still painted by absolute
+addressing, which never scrolls. History rows are the only thing that scrolls:
+the painter writes them to the top rows, a screen at a time, and sends line
+feeds from the last row. When the pane merely scrolled, its old top rows are
+the new history rows and are on the terminal already, so the line feeds are
+all that is written, and the rows that moved up are not painted again. All of
+it is inside the frame's synchronized update. History that arrives while the
+pane is on its alternate screen is pushed through the main screen in the same
+update. The first time the viewer takes the main screen it moves what the
+terminal showed into the scrollback (ED 2 in tmux, else by scrolling a screen).
+
+**Daemon.** The session keeps, per viewer, the index (from the oldest row, see
+fact 10) of the first history row the viewer lacks, and the content of the last
+eight rows it sent. Because the size of the history says little (fact 11), every
+read first reads those eight rows again:
+
+- They are where they were: the rows after them are new and are sent.
+- They are not: tmux may have dropped old rows. They are looked for one, two,
+  ... ten drops further up, and the index moves there.
+- They are nowhere, or the viewer is further behind than it keeps: the history
+  was cleared, rewritten or overrun. The next frame tells the viewer to drop
+  its scrollback (ED 3) and sends the tail of the history again.
+
+So losing track costs bytes and does not leave the scrollback wrong. A change
+of the pane's size, or of the viewer's terminal, always takes the last path,
+once the size has been still for 250 ms: the remote history was reflowed, and
+the local terminal rearranged its own scrollback in ways the daemon cannot see.
+So does a new connection.
+
+Starting over begins at the oldest row the viewer keeps, with one exception:
+when the history is within a tenth of its limit, the oldest tenth is skipped.
+Those are the rows tmux drops next, and the eight rows just sent would go with
+them. A program that prints into a full history faster than the link carries
+history moves the rows away again and again; the viewer is then started over
+at most once a second, and gets the complete tail when the output calms down.
+
+A full history returns to the same size whenever tmux dropped rows and as many
+new ones arrived, so the size cannot even say that nothing happened. Every
+screen capture therefore also reads the last row sent, in the same request.
+
+**Consistency with the screen.** A frame only carries history rows that had
+left the screen when the frame was captured, so scrollback and screen never
+overlap and, once caught up, have no gap.
+
+**Pacing.** History must not cost what it is there to protect, the echo of a
+keystroke. Rows travel inside frames, so they are subject to the frame pacing,
+and four more limits apply:
+
+- One request reads at most 128 rows, which takes the tmux server 3 to 4 ms
+  (`BenchmarkHistory`). A frame takes one request's worth, and up to four when
+  frames are far apart because the round trip is long.
+- Only one frame that carries history is unacknowledged at a time, so history
+  never queues ahead of more than one screen update.
+- A frame carries no more history than the link takes in about 20 ms, or 60 ms
+  once the viewer has not typed for two seconds. See below for how the daemon
+  knows what the link takes.
+- While the viewer is typing (a keystroke in the last 200 ms), history that
+  does not fit one frame stays back. A backlog is therefore sent in the pauses
+  of typing; the few rows a command just printed still go at once.
+
+*What the link takes.* The pacer keeps the frame that was acknowledged fastest
+in the last 30 to 60 s, the reference, with its size on the wire. A frame with
+history that is `w` bytes larger and was acknowledged `t` later went through at
+`w/t` or faster, and the best of the last eight such frames is the estimate.
+Jitter and lost packets only make `t` longer, so the estimate errs on the low
+side on a bad link. Three details keep it honest:
+
+- A frame is compared with the reference as it was before the frame's own
+  acknowledgement, never with itself.
+- While only history crosses the link, every frame is large. The session then
+  sends a frame that carries nothing, about 40 bytes, once a second, so that
+  the reference is the link's own round trip.
+- A `t` under 5 ms is no measurement: the frame was not held up in a way that
+  can be told from the round trip, and the next one may carry twice as much.
+  That is how the budget grows on a fast link. A reference that was itself
+  held up makes later frames look faster than they were; when three frames in
+  a row then take more than 40 ms and half the estimated rate, the estimates
+  they disprove are dropped.
+
+Sizes are those on the wire. How well rows compress is not known before they
+are read, so the daemon reads what an earlier ratio suggests, compresses the
+batch on its own, and gives back the rows that would go over the budget.
+
+The history a pane already has when the viewer attaches is sent the same way,
+oldest row first, with frames that change nothing on the screen; the screen is
+live meanwhile. Over the simulated links of the benchmark, 10 000 rows of
+coloured text (about 150 kB on the wire) arrive in 1.2 s without shaping, 3 s
+at a 60 ms round trip, 4 s at 120 ms with 2% loss, and 7 to 10 s on the links
+limited to 256 kbit/s, 512 kbit/s and 1 Mbit/s, with nobody typing.
+
+**What is not exact.**
+
+- Rows are painted one by one, so the terminal does not know which of them are
+  one wrapped line. A line that wrapped on the remote is copied from the local
+  scrollback with a line break in it, as it already is from the screen.
+- While the remote pane has another size than the viewer (it yielded to the
+  desk, or the viewer is read-only), the viewer shows part of the pane, and the
+  rows above that part are neither on its screen nor yet in its scrollback.
+- Between a reset and the end of the transfer that follows it, the scrollback
+  holds only the oldest part of the history.
+- Rows that all look the same prove nothing when they are read again. Where
+  the last eight rows sent are identical to eight rows a drop of old rows
+  moved into their place, rows can be skipped without a reset.
+
 ## Input
 
 Each input request starts with `copy-mode -q -t %P`. While a pane is in a mode
@@ -252,7 +392,7 @@ handshake was rejected.
    and service scaffolding.
 2. Attach end to end over TCP for one pane: frames, input, modes, sizing,
    reconnect. End-to-end tests and a latency benchmark over a simulated bad link.
-3. Scrollback sync for programs that use the main screen, clipboard, notification
-   routing, image paste, `new --host`, `open`.
+3. Scrollback sync for programs that use the main screen (done), clipboard,
+   notification routing, image paste, `new --host`, `open`.
 4. tmux-agents integration: host badge and remote rows in the sidebar.
 5. If the benchmark calls for it: QUIC transport, local echo prediction.

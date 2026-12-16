@@ -38,6 +38,9 @@ type recorded struct {
 	seq   uint64
 	full  bool
 	state *frame.State
+	// history is the number of history rows the frame carried.
+	history int
+	reset   bool
 }
 
 // viewer is a minimal client of ServeAttach over loopback TCP: it applies
@@ -50,12 +53,14 @@ type viewer struct {
 
 	autoAck atomic.Bool
 
-	mu     sync.Mutex
-	state  *frame.State
-	log    []recorded
-	events []wire.Event
-	pongs  []int64
-	badErr error
+	mu    sync.Mutex
+	state *frame.State
+	// scrollback is what the frames' history rows add up to.
+	scrollback []string
+	log        []recorded
+	events     []wire.Event
+	pongs      []int64
+	badErr     error
 
 	readDone chan struct{}
 	srvDone  chan error
@@ -201,7 +206,16 @@ func (v *viewer) readLoop() {
 				return
 			}
 			v.state = next
-			v.log = append(v.log, recorded{id: m.ID, seq: m.InputSeq, full: m.Full, state: next})
+			if m.HistoryReset {
+				v.scrollback = nil
+			}
+			for _, row := range m.History {
+				v.scrollback = append(v.scrollback, string(row))
+			}
+			v.log = append(v.log, recorded{
+				id: m.ID, seq: m.InputSeq, full: m.Full, state: next,
+				history: len(m.History), reset: m.HistoryReset,
+			})
 			if want := uint64(len(v.log)); m.ID != want {
 				v.badErr = fmt.Errorf("frame id %d, want %d", m.ID, want)
 			}

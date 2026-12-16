@@ -60,6 +60,8 @@ type ProfileResult struct {
 	PaneSize   string     `json:"pane_size"`
 	Interkey   string     `json:"interkey"`
 	CatchUpRun int        `json:"catch_up_reps"`
+	// ScrollLines is the lines per second of the scroll scenario, when run.
+	ScrollLines int `json:"scroll_lines,omitempty"`
 	// Frames is nil when the frames scenario did not run.
 	Frames *FrameResult `json:"frames,omitempty"`
 }
@@ -154,6 +156,9 @@ func WriteTable(w io.Writer, results []ProfileResult, date string) {
 	fmt.Fprintf(w, "Latency is the time from writing the last byte of a 5-byte token to the complete token appearing in the bytes coming back, in ms. %d samples per cell after %d warm-up samples, one byte every %s, per-sample timeout %.0f ms; a miss counts as slower than every hit and a percentile that falls on a miss is shown as `>%.0f`. Pane size %s on both paths.\n",
 		p.Samples, p.Warmup, p.Interkey, p.TimeoutMs, p.TimeoutMs, p.PaneSize)
 	fmt.Fprintf(w, "Scenarios: quiet screen; stream = the load program repainting at 500 kB/s; catch-up = the stream is stopped and the table shows the time from stopping it until its final marker shows (median of %d runs, slowest in brackets), which includes the one-way delay of the link.\n", p.CatchUpRun)
+	if p.ScrollLines > 0 {
+		fmt.Fprintf(w, "scroll = the load program stays on the main screen and %d new lines a second scroll through it, as the output of a build or an agent does; telepane also copies every line that leaves the top into the local terminal's scrollback, which the other scenarios, on the alternate screen, never need.\n", p.ScrollLines)
+	}
 	fmt.Fprintf(w, "Ping RTT is the average of `ping -c 20` over the shaped loopback inside the namespace. netem arguments per profile:")
 	for _, p := range results {
 		n := p.Netem
