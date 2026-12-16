@@ -197,7 +197,13 @@ type fakeDaemon struct {
 	reject string
 	wg     sync.WaitGroup
 	all    []net.Conn
+	// old makes it answer as a daemon from before scrollback existed.
+	old bool
 }
+
+// oldDaemon makes the fake daemons created from now on answer as a daemon
+// from before scrollback existed. startTuned's tune may set it.
+var oldDaemon bool
 
 func newFakeDaemon(t *testing.T) *fakeDaemon {
 	t.Helper()
@@ -205,7 +211,7 @@ func newFakeDaemon(t *testing.T) *fakeDaemon {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &fakeDaemon{ln: ln, conns: make(chan *dconn, 64)}
+	d := &fakeDaemon{ln: ln, conns: make(chan *dconn, 64), old: oldDaemon}
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
@@ -256,7 +262,11 @@ func (d *fakeDaemon) serve(c net.Conn) {
 		c.Close()
 		return
 	}
-	if err := wire.Accept(wc, hello, &wire.HelloAck{Host: "duvel"}); err != nil {
+	// Like the real daemon, it sends history when asked, unless it plays an
+	// older one that does not know how.
+	ack := &wire.HelloAck{Host: "duvel"}
+	ack.Scrollback = !d.old && hello.Attach != nil && hello.Attach.Scrollback > 0
+	if err := wire.Accept(wc, hello, ack); err != nil {
 		return
 	}
 	dc := &dconn{conn: c, wc: wc, hello: hello, in: make(chan wire.Message, 1024)}
@@ -433,6 +443,24 @@ func newReference(t *testing.T, cols, rows int) *reference {
 
 func (r *reference) notice(text string)   { _ = r.p.Notice(text) }
 func (r *reference) paint(s *frame.State) { _ = r.p.Paint(s) }
+
+// main makes later paints go to the main screen, as the viewer does for a
+// pane that is not on its alternate screen.
+func (r *reference) main() { r.p.SetAlt(false) }
+
+// history queues rows for the scrollback, as the viewer does for a frame
+// that carries them.
+func (r *reference) history(clear bool, rows ...string) {
+	r.p.Scrollback(byteRows(rows...), clear)
+}
+
+func byteRows(rows ...string) [][]byte {
+	out := make([][]byte, len(rows))
+	for i, r := range rows {
+		out[i] = []byte(r)
+	}
+	return out
+}
 
 // expectOutput waits until the terminal output equals what the reference
 // wrote, and fails as soon as it diverges.

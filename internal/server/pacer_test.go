@@ -106,3 +106,38 @@ func TestPacerIgnoresBadAcks(t *testing.T) {
 		t.Fatalf("send times not pruned: %v", p.sentAt)
 	}
 }
+
+func TestPacerBaseIsTheShortestRecentRoundTrip(t *testing.T) {
+	p := newPacer()
+	if p.base() != 0 {
+		t.Fatalf("base = %v before any acknowledgement", p.base())
+	}
+	now := time.Now()
+	id := uint64(0)
+	trip := func(rtt time.Duration) {
+		id++
+		p.onSend(id, now)
+		now = now.Add(rtt)
+		p.onAck(id, now)
+	}
+	trip(80 * time.Millisecond)
+	trip(20 * time.Millisecond)
+	trip(300 * time.Millisecond)
+	if got := p.base(); got != 20*time.Millisecond {
+		t.Fatalf("base = %v, want the shortest of 80, 20 and 300 ms", got)
+	}
+	// A slow frame at the start of a new period must not become the base:
+	// the period before still counts.
+	now = now.Add(baseRTTWindow + time.Second)
+	trip(300 * time.Millisecond)
+	if got := p.base(); got != 20*time.Millisecond {
+		t.Fatalf("base = %v right after a period ended, want still 20 ms", got)
+	}
+	trip(60 * time.Millisecond)
+	// Two periods on, the path is taken to have changed.
+	now = now.Add(baseRTTWindow + time.Second)
+	trip(70 * time.Millisecond)
+	if got := p.base(); got != 60*time.Millisecond {
+		t.Fatalf("base = %v, want 60 ms once the old period is forgotten", got)
+	}
+}

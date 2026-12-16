@@ -43,6 +43,9 @@ const (
 	// maxCaptureFailures ends a session whose pane cannot be captured.
 	maxCaptureFailures = 10
 	failureBackoff     = 100 * time.Millisecond
+	// historyRetry is how soon the history is read again after a read that
+	// could not be used.
+	historyRetry = 20 * time.Millisecond
 )
 
 // maxQueuedInput bounds the input a session holds before it stops reading
@@ -129,6 +132,7 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 		}()
 	}
 
+	ack.Scrollback = p.Scrollback > 0
 	if err := wire.Accept(conn, hello, ack); err != nil {
 		return err
 	}
@@ -156,6 +160,9 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 		syncMax:   syncMax,
 		silence:   silenceTimeout,
 		tmuxTO:    tmuxTimeout,
+	}
+	if p.Scrollback > 0 {
+		s.sb = newScrollback(p.Scrollback)
 	}
 	s.timer = time.NewTimer(time.Hour)
 	s.timer.Stop()
@@ -204,6 +211,7 @@ type session struct {
 	wantCols int
 	wantRows int
 	sizeNew  bool
+	resized  bool // the viewer's terminal changed size
 	inWake   chan struct{}
 	sizeWake chan struct{}
 	ackWake  chan struct{}
@@ -227,6 +235,17 @@ type session struct {
 	timerC     <-chan time.Time
 	failures   int
 	outputCh   <-chan struct{}
+	// sb syncs the viewer's scrollback; nil when the viewer wants none.
+	sb *scrollback
+	// histWait reports that history is left to send once the frame that
+	// carries the previous batch is acknowledged.
+	histWait bool
+	// typed is when the viewer's input was last passed to the pane.
+	typed time.Time
+	// histDue reports that the attempt timer is armed for history alone: no
+	// capture of the screen is wanted, so a trigger still schedules one at
+	// once instead of waiting for it.
+	histDue bool
 }
 
 // readLoop reads the viewer's messages. It touches only the session's
@@ -260,12 +279,17 @@ func (s *session) readLoop() {
 				return
 			}
 		case *wire.Resize:
-			if s.readOnly || m.Cols < minAttachSize || m.Cols > maxAttachSize ||
+			if m.Cols < minAttachSize || m.Cols > maxAttachSize ||
 				m.Rows < minAttachSize || m.Rows > maxAttachSize {
 				continue
 			}
 			s.mu.Lock()
-			s.wantCols, s.wantRows, s.sizeNew = m.Cols, m.Rows, true
+			// A read-only viewer does not size the pane, but its terminal
+			// rearranged its scrollback all the same.
+			s.resized = true
+			if !s.readOnly {
+				s.wantCols, s.wantRows, s.sizeNew = m.Cols, m.Rows, true
+			}
 			s.mu.Unlock()
 			wake(s.sizeWake)
 		case *wire.Ack:
@@ -352,6 +376,10 @@ func (s *session) run() error {
 				s.blockedAck = false
 				s.schedule(time.Now().Add(s.settle), true)
 			}
+			if s.histWait && s.sb.carrier == 0 {
+				s.histWait = false
+				s.trigger()
+			}
 		case <-fallback.C:
 			s.trigger()
 		case <-silent.C:
@@ -360,6 +388,10 @@ func (s *session) run() error {
 			}
 		case <-s.timerC:
 			s.timerC = nil
+			if s.histDue {
+				s.histDue = false
+				s.want = true
+			}
 			err = s.attempt()
 		}
 		if err == nil {
@@ -443,7 +475,11 @@ func (s *session) unschedule() {
 }
 
 func (s *session) absorbAck() {
-	s.pacer.onAck(s.ackMax.Load(), time.Now())
+	acked, now := s.ackMax.Load(), time.Now()
+	s.pacer.onAck(acked, now)
+	if s.sb != nil {
+		s.sb.onAck(acked, now, s.pacer.base())
+	}
 }
 
 // attempt tries to capture and send the pane's current state. When sending is
@@ -471,8 +507,12 @@ func (s *session) attempt() error {
 	}
 	seq := s.delivered
 
+	probe := -1
+	if s.sb != nil {
+		probe = s.sb.probe()
+	}
 	ctx, cancel := s.tmuxCtx()
-	snap, err := s.ctl.Capture(ctx, s.pane)
+	snap, err := s.ctl.CaptureProbe(ctx, s.pane, probe)
 	cancel()
 	if err != nil {
 		if s.ctx.Err() != nil {
@@ -513,18 +553,84 @@ func (s *session) attempt() error {
 		Cursor: snap.Cursor, Modes: snap.Modes, Title: snap.Title,
 	}
 	f, changed := frame.Diff(s.last, cur)
-	if !changed {
-		return nil
+	hist, err := s.history(snap, now)
+	if err != nil {
+		return err
 	}
-	s.nextID++
-	f.ID = s.nextID
-	f.InputSeq = seq
-	if err := s.conn.Write(&f); err != nil {
-		return fmt.Errorf("attach: send frame: %w", err)
+	if changed || !hist.empty() {
+		s.nextID++
+		f.ID = s.nextID
+		f.InputSeq = seq
+		f.History, f.HistoryReset = hist.lines, hist.reset
+		before := s.conn.Written()
+		if err := s.conn.Write(&f); err != nil {
+			return fmt.Errorf("attach: send frame: %w", err)
+		}
+		sent := time.Now()
+		s.pacer.onSend(f.ID, sent)
+		if len(hist.lines) > 0 {
+			s.sb.sent(f.ID, sent, int(s.conn.Written()-before))
+		}
+		s.last = cur
 	}
-	s.pacer.onSend(f.ID, time.Now())
-	s.last = cur
+	s.historyFollowUp(snap, now)
 	return nil
+}
+
+// history returns the scrollback rows to send with the frame made from snap.
+// A failed read of the history is not fatal: the frame goes without, and the
+// next one tries again.
+func (s *session) history(snap *tmuxctl.Snapshot, now time.Time) (historyBatch, error) {
+	if s.sb == nil {
+		return historyBatch{}, nil
+	}
+	s.histWait = false
+	ctx, cancel := s.tmuxCtx()
+	defer cancel()
+	// Frames that are far apart, on a link with a long round trip, may each
+	// take more requests' worth of history: the tmux server's time spent on
+	// history stays about the same share.
+	requests := 1 + int(s.pacer.interval()/(2*minFrameInterval))
+	b, err := s.sb.collect(ctx, s.ctl, s.pane, snap, now, s.typed, requests)
+	if err != nil {
+		if s.ctx.Err() != nil {
+			return historyBatch{}, nil
+		}
+		if errors.Is(err, tmuxctl.ErrNoPane) || errors.Is(err, tmuxctl.ErrClosed) {
+			return historyBatch{}, err
+		}
+		s.log.Warn("reading history failed", "err", err)
+		// What the viewer holds is unknown now: start over.
+		s.sb.invalidate(now)
+		return historyBatch{}, nil
+	}
+	return b, nil
+}
+
+// historyFollowUp makes sure the frame loop runs again while the viewer lacks
+// rows of the history snap describes, although the screen may not change.
+func (s *session) historyFollowUp(snap *tmuxctl.Snapshot, now time.Time) {
+	b := s.sb
+	if b == nil || !b.pending(snap) {
+		return
+	}
+	switch {
+	case b.carrier != 0:
+		// The acknowledgement of the frame that carries the last batch
+		// triggers the next one.
+		s.histWait = true
+	case now.Before(b.holdUntil) || now.Before(b.yieldUntil):
+		at := b.holdUntil
+		if b.yieldUntil.After(at) {
+			at = b.yieldUntil
+		}
+		s.histDue = true
+		s.schedule(at, true)
+	default:
+		// The history changed while it was read: look again shortly.
+		s.histDue = true
+		s.schedule(now.Add(historyRetry), true)
+	}
 }
 
 // deliverInput passes queued input to the pane, in order and in as few tmux
@@ -575,6 +681,7 @@ func (s *session) deliverInput() error {
 		return nil
 	}
 	s.delivered = batch[len(batch)-1].Seq
+	s.typed = time.Now()
 	s.trigger()
 	return nil
 }
@@ -583,8 +690,16 @@ func (s *session) deliverInput() error {
 func (s *session) applySize() error {
 	s.mu.Lock()
 	cols, rows, fresh := s.wantCols, s.wantRows, s.sizeNew
-	s.sizeNew = false
+	resized := s.resized
+	s.sizeNew, s.resized = false, false
 	s.mu.Unlock()
+	if resized && s.sb != nil {
+		// The viewer's terminal reflowed its scrollback, or moved rows
+		// between scrollback and screen, in ways this side cannot follow:
+		// send the history again.
+		s.sb.invalidate(time.Now())
+		s.trigger()
+	}
 	if !fresh || s.hold == nil {
 		return nil
 	}

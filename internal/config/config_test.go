@@ -29,6 +29,26 @@ func TestMissingFileGivesDefaults(t *testing.T) {
 	if cfg.Target().Explicit() {
 		t.Fatal("default config must select the default tmux server")
 	}
+	if cfg.Viewer.Scrollback != DefaultScrollback {
+		t.Fatalf("default scrollback = %d, want %d", cfg.Viewer.Scrollback, DefaultScrollback)
+	}
+}
+
+func TestViewerScrollback(t *testing.T) {
+	for content, want := range map[string]int{
+		"[listen]\nport = 4000\n":         DefaultScrollback,
+		"[viewer]\nscrollback = 0\n":      0,
+		"[viewer]\nscrollback = 2500\n":   2500,
+		"[viewer]\nscrollback = 100000\n": MaxScrollback,
+	} {
+		cfg, err := Load(write(t, content))
+		if err != nil {
+			t.Fatalf("%q: %v", content, err)
+		}
+		if cfg.Viewer.Scrollback != want {
+			t.Errorf("%q: scrollback = %d, want %d", content, cfg.Viewer.Scrollback, want)
+		}
+	}
 }
 
 func TestLoad(t *testing.T) {
@@ -73,11 +93,13 @@ path = "~/notes"
 
 func TestLoadRejectsMistakes(t *testing.T) {
 	cases := map[string]string{
-		"unknown setting": "[listen]\nprot = 1\n",
-		"valid port":      "[listen]\nport = 70000\n",
-		"plain directory": "[[mirror]]\nname = \"a/b\"\npath = \"/x\"\n",
-		"defined twice":   "[[mirror]]\nname = \"a\"\npath = \"/x\"\n[[mirror]]\nname = \"a\"\npath = \"/y\"\n",
-		"path is empty":   "[[mirror]]\nname = \"a\"\n",
+		"unknown setting":          "[listen]\nprot = 1\n",
+		"valid port":               "[listen]\nport = 70000\n",
+		"plain directory":          "[[mirror]]\nname = \"a/b\"\npath = \"/x\"\n",
+		"defined twice":            "[[mirror]]\nname = \"a\"\npath = \"/x\"\n[[mirror]]\nname = \"a\"\npath = \"/y\"\n",
+		"path is empty":            "[[mirror]]\nname = \"a\"\n",
+		"viewer.scrollback -1":     "[viewer]\nscrollback = -1\n",
+		"viewer.scrollback 100001": "[viewer]\nscrollback = 100001\n",
 	}
 	for want, content := range cases {
 		_, err := Load(write(t, content))

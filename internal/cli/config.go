@@ -48,6 +48,11 @@ func newConfigCmd() *cobra.Command {
 			for _, m := range cfg.Mirror {
 				fmt.Fprintf(out, "mirror:       %s -> %s\n", m.Name, m.Path)
 			}
+			if n := cfg.Viewer.Scrollback; n > 0 {
+				fmt.Fprintf(out, "scrollback:   %d lines\n", n)
+			} else {
+				fmt.Fprintf(out, "scrollback:   off\n")
+			}
 			return nil
 		},
 	}

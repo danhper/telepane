@@ -37,9 +37,16 @@ type Options struct {
 	Pane     string // tmux pane id on the remote host, e.g. "%12"
 	Label    string // what to call the remote in notices, e.g. "duvel"
 	ReadOnly bool
-	Host     string // this machine's name, for Hello
-	Version  string
-	Term     Terminal
+	// Scrollback is the most lines of the remote pane's history to keep in
+	// the terminal's scrollback. With zero the viewer stays on the alternate
+	// screen and the terminal's scrollback is left alone.
+	Scrollback int
+	// ClearSaves reports that the terminal moves the rows in use to its
+	// scrollback when the screen is erased, as tmux does.
+	ClearSaves bool
+	Host       string // this machine's name, for Hello
+	Version    string
+	Term       Terminal
 	// Dial connects to addr. The default is TCP with a 5 s timeout.
 	Dial func(ctx context.Context, addr string) (net.Conn, error)
 	// Logger receives diagnostics. nil discards them. Input and screen content
@@ -66,6 +73,7 @@ func Run(ctx context.Context, o Options) (message string, err error) {
 		return "", fmt.Errorf("terminal raw mode: %w", err)
 	}
 	p := frame.NewPainter(o.Term, cols, rows)
+	p.ClearSaves(o.ClearSaves)
 	// One deferred function so the order holds on every path, panics included:
 	// the painter leaves the alternate screen before the mode is restored.
 	defer func() {
@@ -105,6 +113,8 @@ type dialResult struct {
 	rejected bool
 	cols     int
 	rows     int
+	// scrollback reports that the daemon sends the pane's history.
+	scrollback bool
 }
 
 // session is one established connection.
@@ -125,6 +135,10 @@ type session struct {
 	silence   *time.Timer
 	helloCols int
 	helloRows int
+	// scrollback reports that the daemon sends the pane's history on this
+	// connection. The viewer then shows a pane that is on its main screen on
+	// the terminal's main screen, whose scrollback receives that history.
+	scrollback bool
 }
 
 type viewer struct {
@@ -149,6 +163,11 @@ type viewer struct {
 	pending      []pendingInput
 	pendingBytes int
 	overflow     bool
+
+	// pushed reports that history rows were put in the terminal's scrollback.
+	// Until then a reset has nothing of the viewer's to drop, and what the
+	// terminal held before the viewer started is kept.
+	pushed bool
 
 	runCtx context.Context
 	wg     sync.WaitGroup
@@ -304,6 +323,7 @@ func (v *viewer) dial(cols, rows int) dialResult {
 		Version: v.o.Version,
 		Attach: &wire.AttachParams{
 			Pane: v.o.Pane, Cols: cols, Rows: rows, ReadOnly: v.o.ReadOnly,
+			Scrollback: v.o.Scrollback,
 		},
 	}
 	ack, err := wire.ClientHandshake(wc, hello)
@@ -326,6 +346,7 @@ func (v *viewer) dial(cols, rows int) dialResult {
 	// write loop for ever.
 	wc.SetWriteTimeout(writeTimeout)
 	res.conn, res.wc = conn, wc
+	res.scrollback = ack.Scrollback && v.o.Scrollback > 0
 	return res
 }
 
@@ -351,6 +372,7 @@ func (v *viewer) onDialed(r dialResult) (reject, err error) {
 		writerDone: make(chan struct{}),
 		silence:    time.NewTimer(silenceTimeout),
 		helloCols:  r.cols, helloRows: r.rows,
+		scrollback: r.scrollback,
 	}
 	v.sess = s
 	v.state = nil
@@ -594,6 +616,15 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 			return "", false, nil
 		}
 		v.state, v.shown = next, next
+		// Without scrollback everything is drawn on the alternate screen. With
+		// it the terminal follows the pane, so that a program on the pane's
+		// main screen is shown on the terminal's, above which the scrollback
+		// is.
+		v.p.SetAlt(!s.scrollback || next.Modes.Alt)
+		if s.scrollback && (len(m.History) > 0 || m.HistoryReset) {
+			v.p.Scrollback(m.History, m.HistoryReset && v.pushed)
+			v.pushed = v.pushed || len(m.History) > 0
+		}
 		if perr := v.p.Paint(next); perr != nil {
 			return "", false, fmt.Errorf("terminal: %w", perr)
 		}
