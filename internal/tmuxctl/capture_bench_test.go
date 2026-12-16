@@ -3,6 +3,7 @@ package tmuxctl_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/danhper/telepane/internal/tmuxtest"
@@ -44,6 +45,36 @@ func BenchmarkCapture(b *testing.B) {
 				}
 				if len(snap.Lines) != size.rows {
 					b.Fatalf("captured %d rows, want %d", len(snap.Lines), size.rows)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkHistory measures one request for 128 densely coloured rows of a
+// pane's history: what the scrollback sync asks for, at most, per frame.
+//
+//	go test -run '^$' -bench History ./internal/tmuxctl
+func BenchmarkHistory(b *testing.B) {
+	for _, cols := range []int{100, 250} {
+		b.Run(fmt.Sprintf("%dcols", cols), func(b *testing.B) {
+			s := tmuxtest.Start(b)
+			pane := s.NewSession("bench", cols, 30, strings.Replace(denseScreen, "-lt 90", "-lt 400", 1))
+			s.WaitForText(pane, "END")
+			c := attach(b, s, "bench")
+			ctx := context.Background()
+			idx := make([]int, 128)
+			for i := range idx {
+				idx[i] = 100 + i
+			}
+			b.ResetTimer()
+			for b.Loop() {
+				h, err := c.History(ctx, pane, idx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if h.Size < 300 || len(h.Lines[127]) == 0 {
+					b.Fatalf("history of %d rows, last row %q", h.Size, h.Lines[127])
 				}
 			}
 		})
