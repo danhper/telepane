@@ -164,10 +164,13 @@ type viewer struct {
 	pendingBytes int
 	overflow     bool
 
-	// pushed reports that history rows were put in the terminal's scrollback.
-	// Until then a reset has nothing of the viewer's to drop, and what the
-	// terminal held before the viewer started is kept.
-	pushed bool
+	// owned reports that the terminal's scrollback may hold rows of the
+	// remote pane: a frame was drawn with scrollback on. From then on the
+	// terminal can have moved rows of the pane there by itself, when it was
+	// resized, besides the history rows the viewer put there. Until then a
+	// reset has nothing of the viewer's to drop, and what the terminal held
+	// before the viewer started is kept.
+	owned bool
 
 	runCtx context.Context
 	wg     sync.WaitGroup
@@ -622,9 +625,9 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 		// is.
 		v.p.SetAlt(!s.scrollback || next.Modes.Alt)
 		if s.scrollback && (len(m.History) > 0 || m.HistoryReset) {
-			v.p.Scrollback(m.History, m.HistoryReset && v.pushed)
-			v.pushed = v.pushed || len(m.History) > 0
+			v.p.Scrollback(m.History, m.HistoryReset && v.owned)
 		}
+		v.owned = v.owned || s.scrollback
 		if perr := v.p.Paint(next); perr != nil {
 			return "", false, fmt.Errorf("terminal: %w", perr)
 		}

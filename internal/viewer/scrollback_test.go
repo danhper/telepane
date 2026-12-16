@@ -131,3 +131,30 @@ func TestNoScrollbackWithoutTheDaemon(t *testing.T) {
 		})
 	}
 }
+
+// A terminal that is resized moves rows of its screen to its scrollback by
+// itself. So once the pane was shown, a reset drops the scrollback even if no
+// history row was ever sent: rows of the pane can be there all the same.
+func TestResetDropsWhatTheTerminalKeptByItself(t *testing.T) {
+	h := start(t, func(o *Options) { o.Scrollback = 500 })
+	c := h.d.accept(t)
+	ref := newReference(t, 40, 10)
+	ref.notice("connecting to duvel...")
+	s1 := mkState(40, 10, "$ ")
+	ref.main()
+	// The pane's history is empty: the first frame starts the scrollback
+	// without anything to drop or to add.
+	ref.paint(s1)
+	ref.notice("")
+	// After a resize the daemon starts over. Still no rows, but the
+	// terminal may hold some now.
+	ref.history(true)
+	ref.paint(s1)
+
+	c.send(t, withHistory(frameFor(nil, s1, 1), true))
+	c.send(t, withHistory(frameFor(s1, s1, 2), true))
+	h.expectOutput(ref)
+	if !bytes.Contains(h.term.output(), []byte("\x1b[3J")) {
+		t.Fatal("the second reset did not drop the scrollback")
+	}
+}
