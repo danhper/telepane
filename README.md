@@ -20,9 +20,9 @@ links that are not perfect:
   that machine. Any program that works in tmux works here.
 
 Measured over simulated links, with a remote program streaming output: on a
-lossy 120 ms link the echo of a keystroke takes a median of 168 ms through
-telepane, while through a plain byte stream most keystrokes take more than 3 s;
-on a 512 kbit/s link, 94 ms against more than 3 s. On a quiet screen telepane
+lossy 120 ms link the echo of a keystroke takes a median of 160 ms through
+telepane, while through a plain byte stream half the keystrokes take more than
+3 s; on a 512 kbit/s link, 93 ms against more than 3 s. On a quiet screen telepane
 costs a few milliseconds more than a byte stream. A screen that keeps changing
 is sent about 100 times a second on a fast link and less often as the round
 trip grows. See [`docs/benchmark.md`](docs/benchmark.md).
