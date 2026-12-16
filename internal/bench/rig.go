@@ -193,9 +193,36 @@ func slicesReverse(s []func()) []func() {
 	return out
 }
 
+// settle waits until nothing has crossed the link for a moment. A path that
+// was just closed can leave a queue behind on a rate-limited profile: netem
+// holds up to 100 packets, which take 4.7 s to drain at 256 kbit/s, and
+// whatever is measured next would wait behind them.
+func (r *Rig) settle() {
+	const quiet, limit = 300 * time.Millisecond, 20 * time.Second
+	last, ok := loopbackBytes()
+	if !ok {
+		return
+	}
+	start := time.Now()
+	since := start
+	for time.Since(start) < limit {
+		time.Sleep(50 * time.Millisecond)
+		n, _ := loopbackBytes()
+		if n != last {
+			last, since = n, time.Now()
+			continue
+		}
+		if time.Since(since) >= quiet {
+			return
+		}
+	}
+	r.logf("link still busy after %v", limit)
+}
+
 // open creates a remote pane running the load program at rate and attaches the
-// path to it.
+// path to it, once the link is idle.
 func (r *Rig) open(kind Kind, rate int) (*instance, error) {
+	r.settle()
 	r.seq++
 	name := "b" + strconv.Itoa(r.seq)
 	t := r.tp
