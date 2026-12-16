@@ -62,6 +62,13 @@ func (s *Server) dispatch(ctx context.Context, req *wire.Request) *wire.Response
 			break
 		}
 		err = s.killPane(ctx, p)
+	case wire.MethodCapturePane:
+		var p wire.CapturePaneParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.capturePane(ctx, p)
 	default:
 		err = fmt.Errorf("unknown method %q", req.Method)
 	}
@@ -197,6 +204,29 @@ func (s *Server) killPane(ctx context.Context, p wire.PaneRef) error {
 	}
 	_, err := s.o.Target.Run(ctx, "kill-pane", "-t", p.Pane)
 	return err
+}
+
+// capturePane returns what a pane shows as plain text. It exists so that a
+// client can tell panes apart without attaching to them.
+func (s *Server) capturePane(ctx context.Context, p wire.CapturePaneParams) (*wire.CapturePaneResult, error) {
+	if !paneIDRE.MatchString(p.Pane) {
+		return nil, fmt.Errorf("%q is not a pane id", p.Pane)
+	}
+	if p.Lines < 0 {
+		return nil, fmt.Errorf("lines must not be negative, got %d", p.Lines)
+	}
+	out, err := s.o.Target.Run(ctx, "capture-pane", "-p", "-t", p.Pane)
+	if err != nil {
+		return nil, err
+	}
+	rows := strings.Split(out, "\n")
+	for len(rows) > 0 && strings.TrimSpace(rows[len(rows)-1]) == "" {
+		rows = rows[:len(rows)-1]
+	}
+	if p.Lines > 0 && len(rows) > p.Lines {
+		rows = rows[len(rows)-p.Lines:]
+	}
+	return &wire.CapturePaneResult{Rows: rows}, nil
 }
 
 func isControl(r rune) bool { return r < 0x20 || r == 0x7f }

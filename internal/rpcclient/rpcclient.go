@@ -1,5 +1,5 @@
 // Package rpcclient calls the methods of a telepane daemon's RPC session
-// (docs/protocol.md): new-window and kill-pane.
+// (docs/protocol.md): new-window, kill-pane and capture-pane.
 package rpcclient
 
 import (
@@ -94,6 +94,16 @@ func NewWindow(ctx context.Context, o Options, p wire.NewWindowParams) (*wire.Ne
 		return nil, err
 	}
 	return &res, nil
+}
+
+// CapturePane returns the last lines rows (all of them when lines is zero) that
+// a pane on the daemon's tmux server shows, as plain text.
+func CapturePane(ctx context.Context, o Options, pane string, lines int) ([]string, error) {
+	var res wire.CapturePaneResult
+	if err := Call(ctx, o, wire.MethodCapturePane, wire.CapturePaneParams{Pane: pane, Lines: lines}, &res); err != nil {
+		return nil, err
+	}
+	return res.Rows, nil
 }
 
 // KillPane kills a pane on the daemon's tmux server.

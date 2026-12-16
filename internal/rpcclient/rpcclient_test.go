@@ -108,3 +108,41 @@ func TestCallErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestCapturePane(t *testing.T) {
+	var got wire.CapturePaneParams
+	addr := fakeDaemon(t, func(c *wire.Conn) {
+		h, _ := wire.ReadHello(c)
+		_ = wire.Accept(c, h, &wire.HelloAck{})
+		m, _ := c.Read()
+		req := m.(*wire.Request)
+		if req.Method != wire.MethodCapturePane {
+			_ = c.Write(&wire.Response{ID: req.ID, Error: "unexpected " + req.Method})
+			return
+		}
+		_ = wire.Unmarshal(req.Params, &got)
+		raw, _ := wire.Marshal(wire.CapturePaneResult{Rows: []string{"a", "b"}})
+		_ = c.Write(&wire.Response{ID: req.ID, OK: true, Result: raw})
+	})
+	rows, err := CapturePane(context.Background(), Options{Addr: addr}, "%4", 3)
+	if err != nil || len(rows) != 2 || rows[0] != "a" || rows[1] != "b" {
+		t.Fatalf("rows = %q, err = %v", rows, err)
+	}
+	if got.Pane != "%4" || got.Lines != 3 {
+		t.Errorf("daemon got %+v", got)
+	}
+}
+
+func TestCapturePaneDaemonError(t *testing.T) {
+	addr := fakeDaemon(t, func(c *wire.Conn) {
+		h, _ := wire.ReadHello(c)
+		_ = wire.Accept(c, h, &wire.HelloAck{})
+		m, _ := c.Read()
+		_ = c.Write(&wire.Response{ID: m.(*wire.Request).ID, Error: "unknown method \"capture-pane\""})
+	})
+	rows, err := CapturePane(context.Background(), Options{Addr: addr}, "%4", 0)
+	var re *RemoteError
+	if rows != nil || !errors.As(err, &re) {
+		t.Fatalf("rows = %q, err = %v", rows, err)
+	}
+}

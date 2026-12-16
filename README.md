@@ -70,6 +70,7 @@ telepane attach duvel:%12            # show a remote pane in this terminal
 telepane open duvel:%12              # same, in its own local tmux window (or focus it)
 telepane new --host duvel --dir /home/me/src/api -- claude
 telepane kill duvel:%12
+telepane capture --lines 5 duvel:%12   # print what a pane shows, as plain text
 ```
 
 `attach` takes over the terminal until the remote pane closes; closing the local
