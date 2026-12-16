@@ -149,46 +149,64 @@ func startDaemon(t *testing.T, remote *tmuxtest.Server, port int, cfgBody string
 	return d
 }
 
-// start launches the process; a previous one must be dead.
+// start launches the process; a previous one must be dead. Its port can be
+// taken for a moment: other tests' connections get their local ports from the
+// same range, and one of them may hold this one. Then start tries again.
 func (d *daemon) start() {
 	t := d.t
 	t.Helper()
-	d.log = &syncBuffer{}
+	deadline := time.Now().Add(tmuxtest.Timeout)
+	for {
+		out, ok := d.tryStart()
+		if ok {
+			return
+		}
+		if !strings.Contains(out, "address already in use") || time.Now().After(deadline) {
+			t.Fatalf("daemon did not start:\n%s", out)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// tryStart launches the process and waits until it listens. When it does not,
+// the process is gone and its output returned.
+func (d *daemon) tryStart() (out string, ok bool) {
+	t := d.t
+	t.Helper()
+	log := &syncBuffer{}
 	cmd := exec.Command(telepaneBin, "daemon",
 		"--listen", d.addr(), "--insecure-no-auth",
 		"--tmux-socket-path", d.remote.Target.SocketPath)
 	cmd.Env = append(os.Environ(), baseEnv(d.cfg, d.rt)...)
-	cmd.Stderr = d.log
-	cmd.Stdout = d.log
+	cmd.Stderr = log
+	cmd.Stdout = log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	d.cmd = cmd
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		<-done
-	})
-	var last string
-	ok := false
 	deadline := time.Now().Add(tmuxtest.Timeout)
 	for time.Now().Before(deadline) {
-		last = d.log.String()
-		if strings.Contains(last, "msg=listening addr=") {
-			ok = true
-			break
+		if strings.Contains(log.String(), "msg=listening addr=") {
+			d.cmd, d.log, d.done = cmd, log, done
+			t.Cleanup(func() {
+				_ = cmd.Process.Kill()
+				<-done
+				if t.Failed() {
+					t.Logf("daemon log:\n%s", log.String())
+				}
+			})
+			return "", true
 		}
 		select {
 		case <-done:
-			t.Fatalf("daemon exited early:\n%s", last)
+			return "daemon exited early:\n" + log.String(), false
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if !ok {
-		t.Fatalf("daemon never listened:\n%s", last)
-	}
-	d.done = done
+	_ = cmd.Process.Kill()
+	<-done
+	return "daemon never listened:\n" + log.String(), false
 }
 
 // kill stops the daemon with SIGKILL and waits for it to be gone.
@@ -216,6 +234,13 @@ type viewer struct {
 // given size.
 func (p *pair) startViewer(d *daemon, remotePane string, cols, rows int, extra ...string) *viewer {
 	p.t.Helper()
+	return p.startViewerAfter(d, remotePane, cols, rows, "", extra...)
+}
+
+// startViewerAfter is startViewer in a pane that first runs the shell command
+// before, so that the terminal already shows something when the viewer starts.
+func (p *pair) startViewerAfter(d *daemon, remotePane string, cols, rows int, before string, extra ...string) *viewer {
+	p.t.Helper()
 	env := baseEnv(d.cfg, filepath.Join(filepath.Dir(d.rt), "viewer-rt"))
 	args := []string{quote(telepaneBin), "attach", "--addr", d.addr()}
 	for _, e := range extra {
@@ -227,6 +252,9 @@ func (p *pair) startViewer(d *daemon, remotePane string, cols, rows int, extra .
 		envs = append(envs, quote(e))
 	}
 	cmd := "env " + strings.Join(envs, " ") + " " + strings.Join(args, " ") + "; echo VIEWER-EXIT=$?; sleep 600"
+	if before != "" {
+		cmd = before + "; " + cmd
+	}
 	v := &viewer{t: p.t, local: p.local, session: uniq("view")}
 	v.pane = p.local.NewSession(v.session, cols, rows, cmd)
 	return v
