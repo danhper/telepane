@@ -20,9 +20,14 @@ type Profile struct {
 // links also get a short queue (100 packets of 1500 bytes) like a router
 // would, instead of netem's default of 1000, which at these rates is seconds of
 // bufferbloat that would dominate every number.
+//
+// thin is the link on which pacing by round trip alone would fail: the round
+// trip is short enough for the highest frame rate, and the bandwidth is below
+// what that frame rate needs.
 var Profiles = []Profile{
 	{"lan", ""},
 	{"good", "delay 10ms"},
+	{"thin", "delay 5ms rate 256kbit limit 100"},
 	{"typical", "delay 25ms 5ms loss 0.5%"},
 	{"poor", "delay 60ms 15ms loss 2%"},
 	{"poor-slow", "delay 60ms 15ms loss 2% rate 1mbit limit 100"},

@@ -6,7 +6,8 @@
 // (CSI ? 2026 h ... CSI ? 2026 l).
 //
 // SIGUSR1 stops the stream and prints a final marker line; the benchmark uses
-// it for the catch-up scenario.
+// it for the catch-up scenario. With -life D it exits by itself after D, so a
+// pane started on a real machine for `bench probe` cannot be left behind.
 //
 // The repainted text uses only upper case letters and punctuation, never lower
 // case letters, digits or '.', which are reserved for the benchmark's tokens.
@@ -39,14 +40,15 @@ type screen struct {
 
 func main() {
 	rate := flag.Int("rate", 0, "repaint stream in bytes per second; 0 is a quiet screen")
+	life := flag.Duration("life", 0, "exit after this long; 0 runs until ^C or ^D")
 	flag.Parse()
-	if err := run(*rate); err != nil {
+	if err := run(*rate, *life); err != nil {
 		fmt.Fprintln(os.Stderr, "benchload:", err)
 		os.Exit(1)
 	}
 }
 
-func run(rate int) error {
+func run(rate int, life time.Duration) error {
 	in, out := os.Stdin, os.Stdout
 	old, err := term.MakeRaw(int(in.Fd()))
 	if err != nil {
@@ -59,6 +61,16 @@ func run(rate int) error {
 	s.mu.Lock()
 	s.echo()
 	s.mu.Unlock()
+	if life > 0 {
+		time.AfterFunc(life, func() {
+			// Holding the lock keeps the stream from writing after the
+			// terminal has been restored.
+			s.mu.Lock()
+			s.write("\x1b[?1049l")
+			_ = term.Restore(int(in.Fd()), old)
+			os.Exit(0)
+		})
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGUSR1)

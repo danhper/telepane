@@ -10,7 +10,7 @@ import (
 )
 
 // attach starts a control client on session and closes it when the test ends.
-func attach(t *testing.T, s *tmuxtest.Server, session string) *tmuxctl.Control {
+func attach(t testing.TB, s *tmuxtest.Server, session string) *tmuxctl.Control {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

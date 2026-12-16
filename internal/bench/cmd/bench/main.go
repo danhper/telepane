@@ -4,6 +4,7 @@
 //
 //	bench run -profile NAME -telepane BIN -load BIN -json FILE
 //	bench report -out FILE FILE...
+//	bench probe -telepane BIN -target HOST:%N   measure a real link
 //	bench netem NAME          print the netem arguments of a profile
 //	bench sshd ...            baseline remote end (started by run)
 //	bench ssh ...             baseline local end (started by run)
@@ -26,7 +27,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: bench run|report|netem|sshd|ssh ...")
+		fmt.Fprintln(os.Stderr, "usage: bench run|report|probe|netem|sshd|ssh ...")
 		os.Exit(2)
 	}
 	var err error
@@ -36,6 +37,8 @@ func main() {
 		err = runCmd(args)
 	case "report":
 		err = reportCmd(args)
+	case "probe":
+		err = probeCmd(args)
 	case "netem":
 		err = netemCmd(args)
 	case "sshd":
@@ -83,6 +86,9 @@ func runCmd(args []string) error {
 	reps := fs.Int("reps", 3, "catch-up repetitions")
 	rate := fs.Int("rate", 500_000, "stream rate in bytes per second")
 	timeout := fs.Duration("timeout", 3*time.Second, "per-sample timeout")
+	frameRate := fs.Int("frame-rate", 2_000_000, "repaint rate of the frames scenario in bytes per second")
+	frameTime := fs.Duration("frame-time", 10*time.Second, "how long the frames scenario counts paints; 0 skips it")
+	noBaseline := fs.Bool("no-baseline", false, "measure telepane only, to compare two telepane builds")
 	_ = fs.Parse(args)
 	p, err := bench.ProfileByName(*profile)
 	if err != nil {
@@ -102,7 +108,8 @@ func runCmd(args []string) error {
 	cfg := bench.Config{
 		Dir: *dir, Telepane: abs(*tele), Load: abs(*load), Self: self,
 		Samples: *samples, Warmup: *warmup, Reps: *reps, Rate: *rate, Timeout: *timeout,
-		Log: os.Stderr,
+		Log:       os.Stderr,
+		FrameRate: *frameRate, FrameTime: *frameTime, NoBaseline: *noBaseline,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -116,6 +123,42 @@ func runCmd(args []string) error {
 	}
 	_, err = os.Stdout.Write(append(b, '\n'))
 	return err
+}
+
+// probeCmd measures a pane on a real machine through the installed daemons.
+// The pane must run benchload: start one with
+//
+//	telepane new --host HOST --no-open -- /path/to/benchload -rate 500000
+func probeCmd(args []string) error {
+	fs := flag.NewFlagSet("probe", flag.ExitOnError)
+	tele := fs.String("telepane", "telepane", "telepane binary")
+	target := fs.String("target", "", "pane to attach to, HOST:%N")
+	out := fs.String("json", "", "write the result as JSON to this file")
+	samples := fs.Int("samples", 60, "measured samples")
+	warmup := fs.Int("warmup", 8, "warm-up samples")
+	timeout := fs.Duration("timeout", 3*time.Second, "per-sample timeout")
+	_ = fs.Parse(args)
+	if *target == "" {
+		return fmt.Errorf("probe: -target is required")
+	}
+	res, err := bench.Probe(*tele, *target, *samples, *warmup, *timeout)
+	if err != nil {
+		return err
+	}
+	q := func(p float64) string {
+		ms, ok := res.Typing.Quantile(p)
+		if !ok {
+			return fmt.Sprintf(">%.0f", res.TimeoutMs)
+		}
+		return fmt.Sprintf("%.0f", ms)
+	}
+	fmt.Printf("%s: echo p50 %s ms, p95 %s ms, p99 %s ms, %d of %d missed, %.1f paints/s over %.0f s\n",
+		res.Target, q(0.5), q(0.95), q(0.99), res.Typing.Misses, res.Samples, res.FPS, res.Seconds)
+	if *out != "" {
+		b, _ := json.MarshalIndent(res, "", " ")
+		return os.WriteFile(*out, b, 0o644)
+	}
+	return nil
 }
 
 func abs(p string) string {

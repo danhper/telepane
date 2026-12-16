@@ -71,10 +71,14 @@ The server keeps the newest state only:
   been injected, by a size change, and by a slow fallback timer (1 s).
 - After a trigger it waits 2 ms so that a burst becomes one frame.
 - It sends at most one frame per `interval`, where `interval` is half the
-  smoothed round trip, clamped to 16 ms .. 100 ms. A frame goes out at once when
+  smoothed round trip, clamped to 8 ms .. 100 ms. A frame goes out at once when
   the previous one was sent longer ago than that, so the echo of a keystroke
-  typed on a quiet screen is never held back. The lower bound also caps what a
-  viewer costs the tmux server: a capture takes about 3 ms of its single thread.
+  typed on a quiet screen is never held back. The interval runs from the end of
+  one send to the start of the next capture, so the tmux server always gets at
+  least that long between two captures, and a screen that never stops changing
+  is sent about 100 times a second on a fast link. A capture occupies the tmux
+  server's single thread for 0.6 ms (100x30 pane) to 1.8 ms (250x70) on a 2024
+  desktop.
 - It sends nothing while more than 4 frames are unacknowledged. When an ack
   arrives it captures the current state and sends that.
 - A capture identical to the last sent frame sends nothing.
