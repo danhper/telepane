@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/danhper/telepane/internal/frame"
@@ -361,7 +362,9 @@ func (s *session) run() error {
 		case <-s.ctx.Done():
 			return nil
 		case rerr := <-s.readErr:
-			if s.ctx.Err() != nil || errors.Is(rerr, io.EOF) {
+			// A viewer that closes its end while a frame it has not read is
+			// on its way resets the connection. It has left all the same.
+			if s.ctx.Err() != nil || errors.Is(rerr, io.EOF) || errors.Is(rerr, syscall.ECONNRESET) {
 				return nil
 			}
 			return fmt.Errorf("attach: read: %w", rerr)
