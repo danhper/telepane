@@ -138,9 +138,19 @@ func checkConsecutive(t *testing.T, nums []int, last int) {
 // emit is a shell snippet that prints rows "line FROM" to "line TO" in
 // changing colours, pausing briefly after every PAUSE rows (0: never).
 func emit(from, to, pause int) string {
+	return emitThen(from, to, pause, "sleep 0.02")
+}
+
+// emitStepped is emit, except that after every STEP rows the snippet waits
+// for a line of input instead of for the clock.
+func emitStepped(from, to, step int) string {
+	return emitThen(from, to, step, "read x")
+}
+
+func emitThen(from, to, every int, then string) string {
 	s := fmt.Sprintf(`i=%d; while [ $i -le %d ]; do printf '\033[3%%dmline %%d\033[0m of \033[1mthe\033[0m output\n' $((i%%8)) $i; `, from, to)
-	if pause > 0 {
-		s += fmt.Sprintf(`[ $((i%%%d)) -eq 0 ] && sleep 0.02; `, pause)
+	if every > 0 {
+		s += fmt.Sprintf(`[ $((i%%%d)) -eq 0 ] && %s; `, every, then)
 	}
 	return s + `i=$((i+1)); done; `
 }
@@ -184,14 +194,25 @@ func TestScrollbackAcrossHistoryTrims(t *testing.T) {
 	// With a limit of 100 rows tmux drops the oldest 10 for every 10 that
 	// arrive, which moves every row the viewer already has.
 	p.remote.Run("set-option", "-g", "history-limit", "100")
+	const step = 13
 	rp := p.remote.NewSession(uniq("main"), vw, vh,
-		emit(1, 150, 0)+`printf 'READY\n'; read x; `+emit(151, 900, 3)+`printf 'DONE'; exec sleep 600`)
+		emit(1, 150, 0)+`printf 'READY\n'; read x; `+emitStepped(151, 900, step)+`printf 'DONE'; exec sleep 600`)
 	p.remote.WaitForText(rp, "READY")
 	d := startDaemon(t, p.remote, freePort(t), "")
 	v := p.startViewer(d, rp, vw, vh)
 	p.eventuallySameScrollback(rp, v.pane, false, 100)
 
 	p.local.Run("send-keys", "-t", v.pane, "Enter")
+	// The rows come a step at a time, one or two trims each, and the next
+	// step starts when the viewer shows the last one. So they arrive as fast
+	// as this machine mirrors them: a slow machine cannot run out of time,
+	// and a fast one cannot print more than the short history holds.
+	for n := 151; n <= 900; n++ {
+		if n%step == 0 {
+			p.local.WaitForText(v.pane, fmt.Sprintf("line %d of", n))
+			p.remote.Run("send-keys", "-t", rp, "Enter")
+		}
+	}
 	p.remote.WaitForText(rp, "DONE")
 	p.eventuallySameScrollback(rp, v.pane, false, 100)
 	// The local pane keeps 2000 rows: it must hold every row since it
