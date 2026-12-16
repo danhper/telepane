@@ -253,6 +253,8 @@ type StateFile struct {
 const (
 	MethodNewWindow = "new-window"
 	MethodKillPane  = "kill-pane"
+	// MethodCapturePane returns the text a pane shows.
+	MethodCapturePane = "capture-pane"
 )
 
 // Request is an RPC call.
@@ -289,6 +291,19 @@ type NewWindowResult struct {
 // PaneRef names a pane in RPC parameters.
 type PaneRef struct {
 	Pane string `cbor:"1,keyasint"`
+}
+
+// CapturePaneParams are the parameters of MethodCapturePane. Lines limits the
+// result to the last Lines rows; zero means every row.
+type CapturePaneParams struct {
+	Pane  string `cbor:"1,keyasint"`
+	Lines int    `cbor:"2,keyasint,omitempty"`
+}
+
+// CapturePaneResult is the result of MethodCapturePane: the visible rows as
+// plain text, without trailing blank rows.
+type CapturePaneResult struct {
+	Rows []string `cbor:"1,keyasint,omitempty"`
 }
 
 // WireType implementations.

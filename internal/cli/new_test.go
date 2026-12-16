@@ -152,3 +152,35 @@ func TestKillMissingPaneReportsDaemonError(t *testing.T) {
 		t.Error("accepted a bad target")
 	}
 }
+
+func TestCapturePrintsRemotePaneRows(t *testing.T) {
+	f := newFixture(t)
+	f.cacheHost(t, "remotebox")
+	pane := f.remote.NewWindow(`printf 'alpha\nbeta\ngamma\n'; sleep 600`)
+	f.remote.WaitForText(pane, "gamma")
+
+	if out := mustRun(t, "capture", "remotebox:"+pane); out != "alpha\nbeta\ngamma" {
+		t.Errorf("capture printed %q", out)
+	}
+	if out := mustRun(t, "capture", "--lines", "2", "--addr", f.addr, pane); out != "beta\ngamma" {
+		t.Errorf("capture --lines 2 printed %q", out)
+	}
+	// A pane that shows nothing prints nothing and succeeds.
+	blank := f.remote.NewWindow("sleep 600")
+	if out := mustRun(t, "capture", "remotebox:"+blank); out != "" {
+		t.Errorf("blank pane printed %q", out)
+	}
+}
+
+func TestCaptureErrors(t *testing.T) {
+	f := newFixture(t)
+	if _, err := run(t, "capture", "--addr", f.addr, "remotebox:%9999"); err == nil || !strings.Contains(err.Error(), "%9999") {
+		t.Errorf("missing pane: err = %v", err)
+	}
+	if _, err := run(t, "capture", "remotebox:abc"); err == nil {
+		t.Error("accepted a bad target")
+	}
+	if _, err := run(t, "capture", "--lines", "-1", "--addr", f.addr, "remotebox:%1"); err == nil {
+		t.Error("accepted negative --lines")
+	}
+}

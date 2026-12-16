@@ -1,6 +1,7 @@
 package server
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -232,5 +233,61 @@ func TestRPCUnknownMethodAndPing(t *testing.T) {
 	}
 	if p, ok := m.(*wire.Pong); !ok || p.T != 42 {
 		t.Errorf("got %#v", m)
+	}
+}
+
+func (r *rpcClient) capture(pane string, lines int) ([]string, *wire.Response) {
+	r.t.Helper()
+	resp := r.call(wire.MethodCapturePane, wire.CapturePaneParams{Pane: pane, Lines: lines})
+	if !resp.OK {
+		return nil, resp
+	}
+	var res wire.CapturePaneResult
+	if err := wire.Unmarshal(resp.Result, &res); err != nil {
+		r.t.Fatal(err)
+	}
+	return res.Rows, resp
+}
+
+func TestRPCCapturePane(t *testing.T) {
+	srv := tmuxtest.Start(t)
+	pane := srv.NewWindow(`printf 'one\ntwo  \n\nfour\n'; sleep 600`)
+	srv.WaitForText(pane, "four")
+	r := start(t, Options{Target: srv.Target, NoAuth: true})
+	c := newRPC(t, r)
+
+	rows, resp := c.capture(pane, 0)
+	if !resp.OK {
+		t.Fatal(resp.Error)
+	}
+	if want := []string{"one", "two", "", "four"}; !slices.Equal(rows, want) {
+		t.Errorf("rows = %q, want %q", rows, want)
+	}
+	if rows, _ := c.capture(pane, 2); !slices.Equal(rows, []string{"", "four"}) {
+		t.Errorf("lines=2: rows = %q", rows)
+	}
+	if rows, _ := c.capture(pane, 100); len(rows) != 4 {
+		t.Errorf("lines=100: rows = %q", rows)
+	}
+	if _, resp := c.capture(pane, -1); resp.OK {
+		t.Error("accepted negative lines")
+	}
+}
+
+func TestRPCCaptureEmptyPaneAndErrors(t *testing.T) {
+	srv := tmuxtest.Start(t)
+	pane := srv.NewWindow("sleep 600")
+	r := start(t, Options{Target: srv.Target, NoAuth: true})
+	c := newRPC(t, r)
+	if rows, resp := c.capture(pane, 0); !resp.OK || len(rows) != 0 {
+		t.Errorf("blank pane: rows = %q, resp = %+v", rows, resp)
+	}
+	if _, resp := c.capture("%9999", 0); resp.OK || !strings.Contains(resp.Error, "%9999") {
+		t.Errorf("missing pane: resp = %+v", resp)
+	}
+	for _, bad := range []string{"", "main", "%1; kill-server", "-a"} {
+		if _, resp := c.capture(bad, 0); resp.OK {
+			t.Errorf("accepted pane %q", bad)
+		}
 	}
 }
