@@ -496,6 +496,16 @@ func (p *Painter) Stop() error {
 		b = appendDECSCUSR(b, 0)
 		p.shape = 0
 	}
+	if !p.alt && p.noticeOn != "" && p.rows > 0 {
+		// Leaving the alternate screen takes a notice away with it. On the
+		// main screen it would stay, and scroll into the scrollback later.
+		b = appendCUP(b, 1, 1)
+		b = append(b, resetSGR+"\x1b[2K"...)
+		if p.known && len(p.painted[0]) > 0 {
+			b = appendRow(b, p.painted[0])
+			b = append(b, resetSGR+closeLink...)
+		}
+	}
 	b = append(b, "\x1b[?25h\x1b[?7h"...)
 	// last is the lowest row of the main screen that is in use, when known.
 	last, lastKnown := -1, p.known && !p.alt

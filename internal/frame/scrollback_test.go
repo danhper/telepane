@@ -118,3 +118,42 @@ func TestStopDropsQueuedScrollback(t *testing.T) {
 		t.Fatalf("Stop painted queued rows: %q", rec.all())
 	}
 }
+
+// On the main screen nothing takes a notice away when the painter stops, so
+// Stop has to put back the row it covers.
+func TestStopTakesTheNoticeOffTheMainScreen(t *testing.T) {
+	p, rec := newTestPainter(40, 4)
+	p.ClearSaves(true)
+	p.SetAlt(false)
+	st := stateOf(40, rowsOf("row", 0, 4))
+	if err := p.Paint(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Notice("reconnecting"); err != nil {
+		t.Fatal(err)
+	}
+	rec.reset()
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	out := rec.all()
+	if !strings.Contains(out, "\x1b[1;1H\x1b[0m\x1b[2Krow-0") {
+		t.Fatalf("Stop did not repaint the row under the notice: %q", out)
+	}
+	if strings.Contains(out, "reconnecting") {
+		t.Fatalf("Stop wrote the notice again: %q", out)
+	}
+
+	// On the alternate screen leaving it is enough, and the bytes are the
+	// ones Stop always wrote.
+	p, rec = newTestPainter(40, 4)
+	_ = p.Paint(st)
+	_ = p.Notice("reconnecting")
+	rec.reset()
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if out := rec.all(); strings.Contains(out, "row-0") || !strings.HasSuffix(out, "\x1b[?1049l") {
+		t.Fatalf("Stop on the alternate screen wrote %q", out)
+	}
+}
