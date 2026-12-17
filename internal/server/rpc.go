@@ -21,6 +21,8 @@ var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // serveRPC answers requests until the connection ends. Requests are handled
 // one at a time, in order.
 func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
+	var up upload
+	defer s.release(&up)
 	for {
 		m, err := c.Read()
 		if err != nil {
@@ -32,7 +34,7 @@ func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
 				return
 			}
 		case *wire.Request:
-			resp := s.dispatch(ctx, m)
+			resp := s.dispatch(ctx, m, &up)
 			if !resp.OK {
 				log.Info("rpc failed", "method", m.Method, "err", resp.Error)
 			}
@@ -43,7 +45,7 @@ func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
 	}
 }
 
-func (s *Server) dispatch(ctx context.Context, req *wire.Request) *wire.Response {
+func (s *Server) dispatch(ctx context.Context, req *wire.Request, up *upload) *wire.Response {
 	resp := &wire.Response{ID: req.ID}
 	var result any
 	var err error
@@ -69,6 +71,14 @@ func (s *Server) dispatch(ctx context.Context, req *wire.Request) *wire.Response
 			break
 		}
 		result, err = s.capturePane(ctx, p)
+	case wire.MethodPutImage:
+		var p wire.PutImageParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			s.release(up)
+			break
+		}
+		result, err = s.putImage(ctx, up, p)
 	default:
 		err = fmt.Errorf("unknown method %q", req.Method)
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/danhper/telepane/internal/clipboard"
 	"github.com/danhper/telepane/internal/config"
 	"github.com/danhper/telepane/internal/server"
 	"github.com/danhper/telepane/internal/tailnet"
@@ -49,6 +50,7 @@ keep a cache of theirs. Usually run by the background service
 				Version:    Version,
 				RuntimeDir: config.RuntimeDir(),
 				Logger:     logger,
+				Clipboard:  clipboard.OS(),
 			}
 			if !noAuth {
 				bin := tailnet.FindBinary()

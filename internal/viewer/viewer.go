@@ -52,6 +52,20 @@ type Options struct {
 	// Logger receives diagnostics. nil discards them. Input and screen content
 	// are never logged.
 	Logger *slog.Logger
+
+	// Copy receives what a program in the remote pane copies (OSC 52). nil
+	// drops it, unless CopyOSC52 is set.
+	Copy TextSink
+	// CopyOSC52 also hands what the remote program copies to the terminal,
+	// as an OSC 52, for terminals that set the clipboard from it.
+	CopyOSC52 bool
+	// Images, PutImage and PasteKeys make image paste work: when the user
+	// types one of PasteKeys and the local clipboard holds an image, it is
+	// uploaded with PutImage before the key is sent. Image paste is off when
+	// any of them is missing.
+	Images    ImageSource
+	PutImage  PutImageFunc
+	PasteKeys [][]byte
 }
 
 // Run shows the pane until it ends. It returns a short message for the user
@@ -164,6 +178,16 @@ type viewer struct {
 	pendingBytes int
 	overflow     bool
 
+	copier *copier
+	// Image paste: the paste in progress, the last image uploaded, and
+	// whether the user's input is inside a bracketed paste.
+	paste      pasteState
+	pasteGen   uint64
+	pasteCh    chan pasteResult
+	pasteTimer *time.Timer
+	sent       *sentImage
+	inBracket  bool
+
 	// owned reports that the terminal's scrollback may hold rows of the
 	// remote pane: a frame was drawn with scrollback on. From then on the
 	// terminal can have moved rows of the pane there by itself, when it was
@@ -188,6 +212,9 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 	v.retry.Stop()
 	v.evTimer = time.NewTimer(time.Hour)
 	v.evTimer.Stop()
+	v.pasteTimer = time.NewTimer(time.Hour)
+	v.pasteTimer.Stop()
+	v.pasteCh = make(chan pasteResult, 1)
 	defer func() {
 		close(done)
 		cancel()
@@ -202,11 +229,23 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 		}
 		v.retry.Stop()
 		v.evTimer.Stop()
+		v.pasteTimer.Stop()
 	}()
 
 	inputCh := make(chan []byte)
 	inputErr := make(chan error, 1)
 	go v.readInput(done, inputCh, inputErr)
+
+	if v.o.Copy != nil {
+		v.copier = newCopier(v.o.Copy)
+		v.wg.Add(1)
+		go func() {
+			defer v.wg.Done()
+			v.copier.run(v.runCtx, done, func(err error) {
+				v.log.Debug("setting the clipboard failed", "err", err)
+			})
+		}()
+	}
 
 	pings := time.NewTicker(pingInterval)
 	defer pings.Stop()
@@ -266,6 +305,10 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 		case <-v.evTimer.C:
 			v.evNotice = ""
 			err = v.refreshNotice()
+		case r := <-v.pasteCh:
+			err = v.onPasteResult(r)
+		case <-v.pasteTimer.C:
+			err = v.onPasteTimeout()
 		}
 		if err != nil {
 			return "", err
@@ -530,7 +573,25 @@ func (v *viewer) sendInput(p pendingInput) bool {
 	return v.sendAt(&wire.Input{Seq: v.sess.seq, Data: p.data}, p.at)
 }
 
+// onInput handles what the user typed. A paste key starts an image paste,
+// and holds itself and everything typed after it until the paste is done.
 func (v *viewer) onInput(chunk []byte) {
+	if v.paste.active {
+		v.paste.held = append(v.paste.held, chunk...)
+		return
+	}
+	if i, n := v.findPasteKey(chunk); i >= 0 {
+		if i > 0 {
+			v.queueInput(chunk[:i])
+		}
+		v.startPaste(chunk[i:], n)
+		return
+	}
+	v.queueInput(chunk)
+}
+
+// queueInput sends chunk to the daemon, or keeps it while disconnected.
+func (v *viewer) queueInput(chunk []byte) {
 	p := pendingInput{at: time.Now(), data: chunk}
 	if v.sess != nil && v.sendInput(p) {
 		return
@@ -649,12 +710,19 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 			}
 			return m.Text, true, nil
 		case wire.EventNotice:
-			v.evNotice = m.Text
-			v.evTimer.Reset(noticeTTL)
-			return "", false, v.refreshNotice()
+			return "", false, v.notice(m.Text)
 		case wire.EventBell:
 			if _, werr := v.o.Term.Write([]byte{7}); werr != nil {
 				return "", false, fmt.Errorf("terminal: %w", werr)
+			}
+		case wire.EventClipboard:
+			if v.copier != nil {
+				v.copier.put(m.Data)
+			}
+			if v.o.CopyOSC52 {
+				if _, werr := v.o.Term.Write(osc52(m.Data)); werr != nil {
+					return "", false, fmt.Errorf("terminal: %w", werr)
+				}
 			}
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -60,6 +61,9 @@ type Options struct {
 	RuntimeDir string
 	// Logger defaults to one that discards everything.
 	Logger *slog.Logger
+	// Clipboard receives the images viewers paste (put-image). nil means
+	// this host has no clipboard to put them on: they are only stored.
+	Clipboard ImageClipboard
 }
 
 // Server is the daemon.
@@ -80,6 +84,10 @@ type Server struct {
 	pins *Pins
 
 	lim limiter
+
+	// uploading is the size of the images being uploaded, all connections
+	// together.
+	uploading atomic.Int64
 
 	connMu  sync.Mutex
 	conns   map[net.Conn]struct{}

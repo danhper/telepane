@@ -84,7 +84,29 @@ type Viewer struct {
 	// then stays on the terminal's alternate screen and leaves its scrollback
 	// alone.
 	Scrollback int `toml:"scrollback"`
+	// Clipboard says where text that a program in a remote pane copies (OSC
+	// 52) goes: "auto" (the default; the local tmux buffer when attach runs
+	// in tmux, and the system clipboard when there is a tool for it, else an
+	// OSC 52 to the terminal), "tmux" (the local tmux buffer only), "osc52"
+	// (the terminal only) or "off".
+	Clipboard string `toml:"clipboard"`
+	// ImagePasteKeys are the keys that paste an image from this machine's
+	// clipboard into the remote pane, such as "ctrl+v". An empty list turns
+	// image paste off. Nil means the default, ctrl+v.
+	ImagePasteKeys []string `toml:"image_paste_keys"`
 }
+
+// Clipboard modes.
+const (
+	ClipboardAuto  = "auto"
+	ClipboardTmux  = "tmux"
+	ClipboardOSC52 = "osc52"
+	ClipboardOff   = "off"
+)
+
+// DefaultImagePasteKeys is Viewer.ImagePasteKeys when the config does not set
+// it: the key agent TUIs paste an image with.
+var DefaultImagePasteKeys = []string{"ctrl+v"}
 
 // DefaultScrollback is Viewer.Scrollback when the config does not set it.
 const DefaultScrollback = 10_000
@@ -97,7 +119,7 @@ func Default() *Config {
 	return &Config{
 		Listen: Listen{Port: wire.DefaultPort},
 		Peers:  Peers{Discover: true},
-		Viewer: Viewer{Scrollback: DefaultScrollback},
+		Viewer: Viewer{Scrollback: DefaultScrollback, Clipboard: ClipboardAuto, ImagePasteKeys: DefaultImagePasteKeys},
 	}
 }
 
@@ -136,6 +158,21 @@ func (c *Config) validate() error {
 	}
 	if c.Viewer.Scrollback < 0 || c.Viewer.Scrollback > MaxScrollback {
 		return fmt.Errorf("viewer.scrollback %d is not between 0 and %d", c.Viewer.Scrollback, MaxScrollback)
+	}
+	switch c.Viewer.Clipboard {
+	case "":
+		c.Viewer.Clipboard = ClipboardAuto
+	case ClipboardAuto, ClipboardTmux, ClipboardOSC52, ClipboardOff:
+	default:
+		return fmt.Errorf("viewer.clipboard %q is not one of auto, tmux, osc52, off", c.Viewer.Clipboard)
+	}
+	if c.Viewer.ImagePasteKeys == nil {
+		c.Viewer.ImagePasteKeys = DefaultImagePasteKeys
+	}
+	for _, k := range c.Viewer.ImagePasteKeys {
+		if _, err := KeyEncodings(k); err != nil {
+			return fmt.Errorf("viewer.image_paste_keys: %w", err)
+		}
 	}
 	seen := map[string]bool{}
 	for i := range c.Mirror {
