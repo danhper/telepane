@@ -235,6 +235,7 @@ func (s *Subscriber) apply(m wire.Message) {
 	case *wire.Inventory:
 		s.hf.Seq, s.hf.Time = m.Seq, m.Time
 		s.hf.TmuxRunning = m.TmuxRunning
+		s.hf.ActiveAt = m.ActiveAt
 		s.hf.Panes = panesToJSON(m.Panes)
 		if m.Version != "" {
 			s.hf.Version = m.Version

@@ -237,6 +237,9 @@ type Inventory struct {
 	TmuxVersion string `cbor:"5,keyasint,omitempty"`
 	TmuxRunning bool   `cbor:"6,keyasint,omitempty"`
 	Panes       []Pane `cbor:"7,keyasint,omitempty"`
+	// ActiveAt is the unix time, rounded down to 5 s, at which the user last
+	// used a regular tmux client on this host; zero when none is attached.
+	ActiveAt int64 `cbor:"8,keyasint,omitempty"`
 }
 
 // StateFile is one mirrored file that changed or was removed.
@@ -255,6 +258,9 @@ const (
 	MethodKillPane  = "kill-pane"
 	// MethodCapturePane returns the text a pane shows.
 	MethodCapturePane = "capture-pane"
+	// MethodNotify raises a desktop notification, routed to the machine the
+	// user is using when the parameters ask for it.
+	MethodNotify = "notify"
 )
 
 // Request is an RPC call.
@@ -304,6 +310,34 @@ type CapturePaneParams struct {
 // plain text, without trailing blank rows.
 type CapturePaneResult struct {
 	Rows []string `cbor:"1,keyasint,omitempty"`
+}
+
+// NotifyParams are the parameters of MethodNotify. Host and Pane name the pane
+// the notification is about; the daemon fills Host in when it is empty. With
+// Route the receiving daemon picks the machine that shows the notification;
+// without it the notification is shown on the receiving machine.
+type NotifyParams struct {
+	Title string `cbor:"1,keyasint"`
+	Body  string `cbor:"2,keyasint,omitempty"`
+	Host  string `cbor:"3,keyasint,omitempty"`
+	Pane  string `cbor:"4,keyasint,omitempty"`
+	// Key makes a repeat of the same notification within 30 s a no-op.
+	Key   string `cbor:"5,keyasint,omitempty"`
+	Route bool   `cbor:"6,keyasint,omitempty"`
+}
+
+// Outcomes of MethodNotify, in NotifyResult.Status.
+const (
+	NotifyDelivered  = "delivered"
+	NotifySuppressed = "suppressed"
+	NotifyDuplicate  = "duplicate"
+)
+
+// NotifyResult is the result of MethodNotify. Host is the machine that
+// handled it.
+type NotifyResult struct {
+	Status string `cbor:"1,keyasint"`
+	Host   string `cbor:"2,keyasint,omitempty"`
 }
 
 // WireType implementations.
