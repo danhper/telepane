@@ -382,3 +382,16 @@ func TestRecordedPathReachesTheDaemon(t *testing.T) {
 		t.Fatalf("plist lacks the merged PATH:\n%s", plist)
 	}
 }
+
+// install-binary makes the daemon exit with an error after replacing its
+// binary and relies on the service manager starting it again.
+func TestDefinitionsRestartAfterAnErrorExit(t *testing.T) {
+	unit := renderUnit("/opt/bin/telepane", "", "")
+	if !strings.Contains(unit, "\nRestart=on-failure\n") || strings.Contains(unit, "RestartPreventExitStatus") || strings.Contains(unit, "SuccessExitStatus") {
+		t.Errorf("unit does not restart on a non-zero exit:\n%s", unit)
+	}
+	plist := renderPlist("/opt/bin/telepane", "", "/logs", "/usr/bin")
+	if !strings.Contains(plist, "<key>KeepAlive</key>\n  <true/>") {
+		t.Errorf("plist does not keep the agent alive:\n%s", plist)
+	}
+}

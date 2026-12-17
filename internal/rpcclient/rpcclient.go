@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/danhper/telepane/internal/wire"
@@ -109,4 +110,21 @@ func CapturePane(ctx context.Context, o Options, pane string, lines int) ([]stri
 // KillPane kills a pane on the daemon's tmux server.
 func KillPane(ctx context.Context, o Options, pane string) error {
 	return Call(ctx, o, wire.MethodKillPane, wire.PaneRef{Pane: pane}, nil)
+}
+
+// InstallBinary sends one chunk of a binary upload (see
+// wire.InstallBinaryParams).
+func InstallBinary(ctx context.Context, o Options, p wire.InstallBinaryParams) (*wire.InstallBinaryResult, error) {
+	var res wire.InstallBinaryResult
+	if err := Call(ctx, o, wire.MethodInstallBinary, p, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// IsUnknownMethod reports whether err says that the daemon is too old to know
+// the method it was asked to run.
+func IsUnknownMethod(err error) bool {
+	var re *RemoteError
+	return errors.As(err, &re) && strings.HasPrefix(re.Msg, "unknown method")
 }
