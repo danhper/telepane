@@ -35,12 +35,15 @@ type HostFile struct {
 	TmuxVersion string `json:"tmux_version"`
 	// OS and Arch are the host's runtime.GOOS and runtime.GOARCH; empty for a
 	// daemon from before they were reported.
-	OS          string     `json:"os,omitempty"`
-	Arch        string     `json:"arch,omitempty"`
-	TmuxRunning bool       `json:"tmux_running"`
-	Seq         uint64     `json:"seq"`
-	Time        int64      `json:"time"`
-	Panes       []PaneJSON `json:"panes"`
+	OS          string `json:"os,omitempty"`
+	Arch        string `json:"arch,omitempty"`
+	TmuxRunning bool   `json:"tmux_running"`
+	// ActiveAt is the unix time the user last used the host, 0 when nobody
+	// is attached to its tmux server.
+	ActiveAt int64      `json:"active_at"`
+	Seq      uint64     `json:"seq"`
+	Time     int64      `json:"time"`
+	Panes    []PaneJSON `json:"panes"`
 }
 
 // PaneJSON mirrors wire.Pane with snake_case keys.

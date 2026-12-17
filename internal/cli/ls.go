@@ -26,12 +26,14 @@ type lsPane struct {
 }
 
 type lsHost struct {
-	Host      string   `json:"host"`
-	Local     bool     `json:"local"`
-	Connected bool     `json:"connected"`
-	LastSeen  int64    `json:"last_seen"`
-	Error     string   `json:"error,omitempty"`
-	Panes     []lsPane `json:"panes"`
+	Host      string `json:"host"`
+	Local     bool   `json:"local"`
+	Connected bool   `json:"connected"`
+	LastSeen  int64  `json:"last_seen"`
+	// ActiveAt is when the user last used the host, 0 when nobody is attached.
+	ActiveAt int64    `json:"active_at"`
+	Error    string   `json:"error,omitempty"`
+	Panes    []lsPane `json:"panes"`
 }
 
 type lsDoc struct {
@@ -82,6 +84,9 @@ func collectPanes(cmd *cobra.Command, cfg *config.Config, only string) (*lsDoc, 
 		}
 		h := lsHost{Host: local, Local: true, Connected: true, LastSeen: now().Unix()}
 		h.Panes = toLsPanes(local, wirePanesJSON(panes))
+		if clients, err := fleet.ListClients(cmd.Context(), cfg.Target()); err == nil {
+			h.ActiveAt = fleet.LatestActivity(clients)
+		}
 		doc.Hosts = append(doc.Hosts, h)
 	}
 	cache := &fleet.Cache{Dir: config.RuntimeDir()}
@@ -94,7 +99,7 @@ func collectPanes(cmd *cobra.Command, cfg *config.Config, only string) (*lsDoc, 
 			continue
 		}
 		doc.Hosts = append(doc.Hosts, lsHost{
-			Host: hf.Host, Connected: hf.Connected, LastSeen: hf.LastSeen,
+			Host: hf.Host, Connected: hf.Connected, LastSeen: hf.LastSeen, ActiveAt: hf.ActiveAt,
 			Error: hf.Error, Panes: toLsPanes(hf.Host, hf.Panes),
 		})
 	}

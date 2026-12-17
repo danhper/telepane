@@ -10,6 +10,7 @@ import (
 	"github.com/danhper/telepane/internal/config"
 	"github.com/danhper/telepane/internal/doctor"
 	"github.com/danhper/telepane/internal/fleet"
+	"github.com/danhper/telepane/internal/notify"
 	"github.com/danhper/telepane/internal/service"
 	"github.com/danhper/telepane/internal/tailnet"
 )
@@ -37,6 +38,7 @@ non-zero if any check failed; warnings do not fail it.`,
 				doctor.TmuxVersion(target),
 				doctor.TmuxServer(target),
 				doctor.RuntimeDir(config.RuntimeDir()),
+				doctor.Notifier(notify.NewSystemSender(cfg.Notify.Command)),
 			)
 			if m, err := service.New(); err == nil {
 				checks = append(checks, doctor.Service(m))

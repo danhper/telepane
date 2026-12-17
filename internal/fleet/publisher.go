@@ -44,6 +44,10 @@ type fileKey struct{ channel, path string }
 type Publisher struct {
 	o PublisherOptions
 
+	// listClients is replaceable by tests, which cannot choose the time a
+	// real client's input happens at.
+	listClients func(context.Context, tmuxctl.Target) ([]Client, error)
+
 	// rescan is how often mirror directories are rescanned; tests shorten it.
 	rescan time.Duration
 
@@ -72,8 +76,9 @@ func NewPublisher(o PublisherOptions) *Publisher {
 		o.Interval = time.Second
 	}
 	return &Publisher{
-		o:      o,
-		rescan: 3 * time.Second,
+		o:           o,
+		rescan:      3 * time.Second,
+		listClients: ListClients,
 		inv: wire.Inventory{
 			Host: o.Host, Seq: 1, Time: time.Now().Unix(), Version: o.Version,
 			OS: runtime.GOOS, Arch: runtime.GOARCH,
@@ -138,10 +143,18 @@ func (p *Publisher) poll(ctx context.Context) {
 		p.mu.Unlock()
 		return
 	}
+	var activeAt int64
+	if running {
+		// A failure here is not worth losing the pane list over: the user
+		// then simply looks idle until the next poll.
+		if clients, err := p.listClients(ctx, p.o.Target); err == nil {
+			activeAt = LatestActivity(clients)
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pollErr = ""
-	if p.polled && p.inv.TmuxRunning == running && reflect.DeepEqual(p.inv.Panes, panes) {
+	if p.polled && p.inv.TmuxRunning == running && p.inv.ActiveAt == activeAt && reflect.DeepEqual(p.inv.Panes, panes) {
 		return
 	}
 	p.polled = true
@@ -149,6 +162,7 @@ func (p *Publisher) poll(ctx context.Context) {
 	p.inv.Time = time.Now().Unix()
 	p.inv.TmuxRunning = running
 	p.inv.Panes = panes
+	p.inv.ActiveAt = activeAt
 	p.wakeAll()
 }
 

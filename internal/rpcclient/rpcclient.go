@@ -1,5 +1,5 @@
 // Package rpcclient calls the methods of a telepane daemon's RPC session
-// (docs/protocol.md): new-window, kill-pane and capture-pane.
+// (docs/protocol.md): new-window, kill-pane, capture-pane and notify.
 package rpcclient
 
 import (
@@ -117,6 +117,15 @@ func KillPane(ctx context.Context, o Options, pane string) error {
 func InstallBinary(ctx context.Context, o Options, p wire.InstallBinaryParams) (*wire.InstallBinaryResult, error) {
 	var res wire.InstallBinaryResult
 	if err := Call(ctx, o, wire.MethodInstallBinary, p, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Notify raises a notification through the daemon.
+func Notify(ctx context.Context, o Options, p wire.NotifyParams) (*wire.NotifyResult, error) {
+	var res wire.NotifyResult
+	if err := Call(ctx, o, wire.MethodNotify, p, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil

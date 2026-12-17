@@ -84,6 +84,13 @@ func (s *Server) dispatch(ctx context.Context, req *wire.Request) (*wire.Respons
 		var res *wire.InstallBinaryResult
 		res, after, err = s.installBinary(p)
 		result = res
+	case wire.MethodNotify:
+		var p wire.NotifyParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.notifier.Handle(ctx, p)
 	default:
 		err = fmt.Errorf("unknown method %q", req.Method)
 	}

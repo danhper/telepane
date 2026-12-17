@@ -244,6 +244,9 @@ type Inventory struct {
 	// OS and Arch are the host's runtime.GOOS and runtime.GOARCH.
 	OS   string `cbor:"9,keyasint,omitempty"`
 	Arch string `cbor:"10,keyasint,omitempty"`
+	// ActiveAt is the unix time, rounded down to 5 s, at which the user last
+	// used a regular tmux client on this host; zero when none is attached.
+	ActiveAt int64 `cbor:"8,keyasint,omitempty"`
 }
 
 // StateFile is one mirrored file that changed or was removed.
@@ -265,6 +268,9 @@ const (
 	// MethodInstallBinary uploads a new telepane executable in chunks and, with
 	// the last chunk, replaces the daemon's own binary.
 	MethodInstallBinary = "install-binary"
+	// MethodNotify raises a desktop notification, routed to the machine the
+	// user is using when the parameters ask for it.
+	MethodNotify = "notify"
 )
 
 // Limits of MethodInstallBinary.
@@ -353,6 +359,34 @@ type InstallBinaryResult struct {
 	// manager starts the new binary. When Done and not Restarting, the daemon
 	// has to be restarted by hand.
 	Restarting bool `cbor:"3,keyasint,omitempty"`
+}
+
+// NotifyParams are the parameters of MethodNotify. Host and Pane name the pane
+// the notification is about; the daemon fills Host in when it is empty. With
+// Route the receiving daemon picks the machine that shows the notification;
+// without it the notification is shown on the receiving machine.
+type NotifyParams struct {
+	Title string `cbor:"1,keyasint"`
+	Body  string `cbor:"2,keyasint,omitempty"`
+	Host  string `cbor:"3,keyasint,omitempty"`
+	Pane  string `cbor:"4,keyasint,omitempty"`
+	// Key makes a repeat of the same notification within 30 s a no-op.
+	Key   string `cbor:"5,keyasint,omitempty"`
+	Route bool   `cbor:"6,keyasint,omitempty"`
+}
+
+// Outcomes of MethodNotify, in NotifyResult.Status.
+const (
+	NotifyDelivered  = "delivered"
+	NotifySuppressed = "suppressed"
+	NotifyDuplicate  = "duplicate"
+)
+
+// NotifyResult is the result of MethodNotify. Host is the machine that
+// handled it.
+type NotifyResult struct {
+	Status string `cbor:"1,keyasint"`
+	Host   string `cbor:"2,keyasint,omitempty"`
 }
 
 // WireType implementations.

@@ -22,6 +22,7 @@ import (
 
 	"github.com/danhper/telepane/internal/config"
 	"github.com/danhper/telepane/internal/fleet"
+	"github.com/danhper/telepane/internal/notify"
 	"github.com/danhper/telepane/internal/tailnet"
 	"github.com/danhper/telepane/internal/tmuxctl"
 	"github.com/danhper/telepane/internal/wire"
@@ -56,10 +57,16 @@ type Options struct {
 	ListenAddr string
 	// NoAuth skips caller identification. It is allowed only when ListenAddr
 	// is a loopback address.
-	NoAuth  bool
+	NoAuth bool
+	// Host names this daemon when NoAuth is set, since there is no tailnet to
+	// ask. Default: the short OS host name.
+	Host    string
 	Version string
 	// Install adjusts install-binary; tests replace its parts.
 	Install InstallOptions
+	// Sender shows notifications. Default: the platform's notifier, or the
+	// configured notify.command.
+	Sender notify.Sender
 	// RuntimeDir is the fleet cache root.
 	RuntimeDir string
 	// Logger defaults to one that discards everything.
@@ -82,6 +89,8 @@ type Server struct {
 
 	pub  *fleet.Publisher
 	pins *Pins
+	// notifier is set before Ready is closed.
+	notifier *notify.Router
 
 	lim limiter
 
@@ -190,7 +199,10 @@ func (s *Server) run(ctx context.Context) error {
 	s.tmuxV = v.String()
 
 	if s.o.NoAuth {
-		s.host = ShortHostname()
+		s.host = s.o.Host
+		if s.host == "" {
+			s.host = ShortHostname()
+		}
 	} else {
 		self, err := s.waitSelf(ctx)
 		if err != nil {
@@ -233,6 +245,7 @@ func (s *Server) run(ctx context.Context) error {
 		Host: s.host, Version: s.o.Version, Target: s.o.Target,
 		Options: s.o.Config.Inventory.Options, Mirrors: s.o.Config.Mirror,
 	})
+	s.notifier = s.newNotifier()
 	mgr := fleet.NewManager(fleet.ManagerOptions{
 		Network:  s.o.Network,
 		Discover: s.o.Config.Peers.Discover && s.o.Network != nil,

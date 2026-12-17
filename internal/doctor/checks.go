@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/danhper/telepane/internal/config"
+	"github.com/danhper/telepane/internal/notify"
 	"github.com/danhper/telepane/internal/service"
 	"github.com/danhper/telepane/internal/tmuxctl"
 )
@@ -103,5 +104,19 @@ func Service(m StatusReader) Check {
 			return Result{name, Fail, "installed but not running (" + st.Detail + ")", "run `telepane service restart`, then check the service logs"}
 		}
 		return Result{Name: name, Level: OK, Message: "running (" + st.Detail + ")"}
+	}
+}
+
+// Notifier checks that this machine can show a desktop notification, which is
+// what `telepane notify` delivers here. Without one, notifications routed to
+// this machine fail, so it is a warning.
+func Notifier(s *notify.SystemSender) Check {
+	return func(context.Context) Result {
+		const name = "notifier"
+		bin, err := s.Available()
+		if err != nil {
+			return Result{name, Warn, err.Error(), "install notify-send (libnotify), or set notify.command in the config"}
+		}
+		return Result{Name: name, Level: OK, Message: bin}
 	}
 }

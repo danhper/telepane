@@ -163,7 +163,7 @@ The subscriber dials the publisher with `kind: fleet`. The publisher sends:
 
 | Message | Meaning |
 |---|---|
-| `Inventory` | Complete list of panes on the publisher. Sent after the handshake and whenever it changes, at most every 200 ms. |
+| `Inventory` | Complete list of panes on the publisher, plus `active_at` (key 8): the unix time, rounded down to 5 s, of the last input at a regular (non-control-mode) tmux client on the publisher, 0 and omitted when none is attached. Sent after the handshake and whenever it changes, at most every 200 ms. Because of the rounding, typing does not resend it more than once per 5 s. |
 | `StateFile{channel, path, data, deleted, mod_time}` | One mirrored file changed or was removed. After the handshake every current file is sent once. |
 | `Event{kind: synced}` | Sent once, after that initial batch. The subscriber then removes mirrored files it holds that were not in the batch. |
 
@@ -221,3 +221,14 @@ connection (same Tailscale user, or `peers.allow_users`), and such callers can
 already start arbitrary commands with `new-window`, so it grants no privilege
 that they lack. The size cap and the single upload bound the cost of a
 misbehaving caller.
+
+| `notify` | `NotifyParams{title, body, host, pane, key, route}` | `NotifyResult{status, host}` |
+
+`notify` shows a desktop notification. `host` and `pane` name the pane it is
+about (the daemon fills in its own name when `host` is empty); `key` makes a
+repeat within 30 s a no-op. With `route` the receiving daemon picks the machine
+to show it on (see Notifications in `architecture.md`) and calls that machine's
+`notify` with `route` unset; without it the daemon shows the notification
+itself. `status` is `delivered`, `suppressed` (the user is looking at the pane)
+or `duplicate` (the key was used in the last 30 s); `host` is the machine that
+handled it. The call fails when nothing could show the notification.
