@@ -21,6 +21,8 @@ var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // serveRPC answers requests until the connection ends. Requests are handled
 // one at a time, in order.
 func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
+	var up imageUpload
+	defer s.release(&up)
 	for {
 		m, err := c.Read()
 		if err != nil {
@@ -32,7 +34,7 @@ func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
 				return
 			}
 		case *wire.Request:
-			resp, after := s.dispatch(ctx, m)
+			resp, after := s.dispatch(ctx, m, &up)
 			if !resp.OK {
 				log.Info("rpc failed", "method", m.Method, "err", resp.Error)
 			}
@@ -46,9 +48,9 @@ func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
 	}
 }
 
-// dispatch runs a request. The returned func, when not nil, runs once the
-// response has been written.
-func (s *Server) dispatch(ctx context.Context, req *wire.Request) (*wire.Response, func()) {
+// dispatch runs a request. up holds the connection's image upload. The
+// returned func, when not nil, runs once the response has been written.
+func (s *Server) dispatch(ctx context.Context, req *wire.Request, up *imageUpload) (*wire.Response, func()) {
 	resp := &wire.Response{ID: req.ID}
 	var result any
 	var after func()
@@ -75,6 +77,14 @@ func (s *Server) dispatch(ctx context.Context, req *wire.Request) (*wire.Respons
 			break
 		}
 		result, err = s.capturePane(ctx, p)
+	case wire.MethodPutImage:
+		var p wire.PutImageParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			s.release(up)
+			break
+		}
+		result, err = s.putImage(ctx, up, p)
 	case wire.MethodInstallBinary:
 		var p wire.InstallBinaryParams
 		if err = wire.Unmarshal(req.Params, &p); err != nil {

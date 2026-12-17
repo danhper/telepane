@@ -173,6 +173,7 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 	s.timer = time.NewTimer(time.Hour)
 	s.timer.Stop()
 	s.outputCh = ctl.Output(p.Pane)
+	s.signals = ctl.Signals(p.Pane)
 	s.lastRecv.Store(time.Now().UnixNano())
 	defer close(s.stop)
 
@@ -241,6 +242,8 @@ type session struct {
 	timerC     <-chan time.Time
 	failures   int
 	outputCh   <-chan struct{}
+	// signals delivers the pane's bells and clipboard writes.
+	signals <-chan tmuxctl.Signal
 	// sb syncs the viewer's scrollback; nil when the viewer wants none.
 	sb *scrollback
 	// histWait reports that history is left to send once the frame that
@@ -373,6 +376,8 @@ func (s *session) run() error {
 			err = s.controlGone()
 		case <-s.outputCh:
 			s.trigger()
+		case sig := <-s.signals:
+			err = s.forwardSignal(sig)
 		case ev := <-s.ctl.Events():
 			if ev.Name == "layout-change" {
 				s.trigger()
@@ -431,6 +436,20 @@ func (s *session) classify(err error) error {
 		}
 	}
 	return err
+}
+
+// forwardSignal passes a bell or a clipboard write of the program in the pane
+// on to the viewer. A read-only viewer gets them too: what the program copies
+// is the user's own data, and the viewer is where the user is.
+func (s *session) forwardSignal(sig tmuxctl.Signal) error {
+	ev := &wire.Event{Kind: wire.EventBell}
+	if sig.Kind == tmuxctl.SignalClipboard {
+		ev = &wire.Event{Kind: wire.EventClipboard, Data: sig.Data}
+	}
+	if err := s.conn.Write(ev); err != nil {
+		return fmt.Errorf("attach: send %s: %w", ev.Kind, err)
+	}
+	return nil
 }
 
 func (s *session) sendExit(text string) {

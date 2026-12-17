@@ -265,6 +265,9 @@ const (
 	MethodKillPane  = "kill-pane"
 	// MethodCapturePane returns the text a pane shows.
 	MethodCapturePane = "capture-pane"
+	// MethodPutImage uploads a PNG image, in chunks, and puts it on the
+	// host's clipboard. See PutImageParams.
+	MethodPutImage = "put-image"
 	// MethodInstallBinary uploads a new telepane executable in chunks and, with
 	// the last chunk, replaces the daemon's own binary.
 	MethodInstallBinary = "install-binary"
@@ -282,6 +285,13 @@ const (
 	InstallChunkSize = 4 << 20
 	MaxInstallChunk  = 8 << 20
 )
+
+// MaxImage is the largest image MethodPutImage takes.
+const MaxImage = 20 << 20
+
+// ImageChunk is the most image bytes one MethodPutImage request carries, well
+// below the message limit.
+const ImageChunk = 4 << 20
 
 // Request is an RPC call.
 type Request struct {
@@ -330,6 +340,27 @@ type CapturePaneParams struct {
 // plain text, without trailing blank rows.
 type CapturePaneResult struct {
 	Rows []string `cbor:"1,keyasint,omitempty"`
+}
+
+// PutImageParams are the parameters of MethodPutImage. An image travels as
+// consecutive chunks on one RPC connection: the first has Offset 0 and starts
+// a new upload of Size bytes, replacing any unfinished one on the connection;
+// each next one starts where the previous ended. The response to the chunk
+// that completes the image carries the result; the others answer with an
+// empty result. An unfinished upload is dropped with its connection.
+type PutImageParams struct {
+	Size   int64  `cbor:"1,keyasint"`
+	Offset int64  `cbor:"2,keyasint"`
+	Data   []byte `cbor:"3,keyasint,omitempty"`
+}
+
+// PutImageResult is the result of the MethodPutImage request that completes
+// an image.
+type PutImageResult struct {
+	// Path is where the host stored the image.
+	Path string `cbor:"1,keyasint,omitempty"`
+	// Clipboard reports that the image is on the host's clipboard.
+	Clipboard bool `cbor:"2,keyasint,omitempty"`
 }
 
 // InstallBinaryParams are the parameters of MethodInstallBinary, one call per

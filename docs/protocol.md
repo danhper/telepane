@@ -55,6 +55,11 @@ Server to client:
 | `Pong{t}` | Reply to `Ping`. |
 | `Event{kind, ...}` | `exit` (pane or session gone, `text` says why), `notice` (text for the user), `bell`, `clipboard` (`data` is the content). |
 
+`bell` and `clipboard` relay what the program in the pane asked of its
+terminal: a BEL that rang (at most one per 500 ms), and an OSC 52 that sets a
+clipboard, with `data` the decoded content (at most 1 MiB; queries and larger
+payloads are not relayed). Read-only viewers receive them too.
+
 Rules:
 
 - Frame ids start at 1 and increase by one. The first frame after a handshake or
@@ -184,6 +189,28 @@ a peer exceeds one of these. The valid files are not affected.
 | `new-window` | `NewWindowParams{dir, name, command, session, env}` | `NewWindowResult{pane, window, session}` |
 | `kill-pane` | `PaneRef{pane}` | none |
 | `capture-pane` | `CapturePaneParams{pane, lines}` | `CapturePaneResult{rows}` (visible text, trailing blank rows dropped, last `lines` rows when `lines` > 0) |
+| `put-image` | `PutImageParams{size, offset, data}` | `PutImageResult{path, clipboard}` on the last chunk, empty before |
+
+A connection may carry several requests, answered one at a time in order.
+
+### put-image
+
+A viewer uploads an image it is about to paste on an RPC connection of its
+own, so that frames and keystrokes on the attach connection are not stuck
+behind megabytes. The image (a PNG of at most 20 MiB) travels in chunks of at
+most 4 MiB, in order, on that one connection:
+
+- The chunk with `offset` 0 starts an upload of `size` bytes, dropping any
+  unfinished one on the connection. Each next chunk has the same `size` and
+  starts where the previous one ended. A chunk that does not fit is an error,
+  and the upload is dropped.
+- The chunk that completes the image is answered with `path`, where the host
+  stored it (`<runtime>/paste/<sha256>.png`, mode 0600, the 20 newest kept), and
+  `clipboard`, whether the host put it on its clipboard. Earlier chunks are
+  answered with an empty result.
+- An unfinished upload is dropped when its connection ends. Uploads in
+  progress hold at most 64 MiB on a daemon, all connections together.
+
 | `install-binary` | `InstallBinaryParams{upload, offset, data, size, sha256, version}` | `InstallBinaryResult{received, done, restarting}` |
 
 ### install-binary

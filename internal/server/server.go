@@ -71,6 +71,9 @@ type Options struct {
 	RuntimeDir string
 	// Logger defaults to one that discards everything.
 	Logger *slog.Logger
+	// Clipboard receives the images viewers paste (put-image). nil means
+	// this host has no clipboard to put them on: they are only stored.
+	Clipboard ImageClipboard
 }
 
 // Server is the daemon.
@@ -94,8 +97,11 @@ type Server struct {
 
 	lim limiter
 
-	instMu sync.Mutex
-	up     *upload
+	// uploading is the size of the images being uploaded, all connections
+	// together.
+	uploading atomic.Int64
+	instMu    sync.Mutex
+	up        *upload
 	// stop ends Run; it is set while Run is running. restarting records that
 	// it was asked to by install-binary. stopped is closed when Run ends.
 	stop       context.CancelFunc

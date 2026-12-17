@@ -15,9 +15,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/danhper/telepane/internal/clipboard"
 	"github.com/danhper/telepane/internal/config"
 	"github.com/danhper/telepane/internal/fleet"
+	"github.com/danhper/telepane/internal/rpcclient"
 	"github.com/danhper/telepane/internal/viewer"
+	"github.com/danhper/telepane/internal/wire"
 )
 
 func init() { register(newAttachCmd) }
@@ -76,11 +79,11 @@ func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollbac
 	if label == "" {
 		label = daddr
 	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
 	if scrollback < 0 {
-		cfg, err := loadConfig()
-		if err != nil {
-			return err
-		}
 		scrollback = cfg.Viewer.Scrollback
 	}
 	scrollback, inTmux := terminalScrollback(cmd.Context(), scrollback)
@@ -103,11 +106,15 @@ func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollbac
 
 	hostname, _ := os.Hostname()
 	hostname, _, _ = strings.Cut(hostname, ".")
-	msg, err := viewer.Run(ctx, viewer.Options{
+	o := viewer.Options{
 		Addr: daddr, Pane: pane, Label: label, ReadOnly: readOnly,
 		Scrollback: scrollback, ClearSaves: inTmux,
 		Host: hostname, Version: Version, Term: t,
-	})
+	}
+	if err := clipboardOptions(&o, cfg.Viewer); err != nil {
+		return err
+	}
+	msg, err := viewer.Run(ctx, o)
 	if err != nil {
 		return err
 	}
@@ -182,4 +189,61 @@ func resolveAddr(explicit, host, runtimeDir string, port int) string {
 		}
 	}
 	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// clipboardOptions sets up where remote copies go and image paste, from the
+// viewer config (see config.Viewer).
+func clipboardOptions(o *viewer.Options, cfg config.Viewer) error {
+	sys := clipboard.OS()
+	local, inTmux, err := localTmuxFromEnv()
+	if err != nil {
+		inTmux = false
+	}
+	var sinks multiSink
+	switch cfg.Clipboard {
+	case config.ClipboardAuto:
+		if inTmux {
+			sinks = append(sinks, clipboard.TmuxBuffer{Target: local.target})
+		}
+		if sys.CanSetText() {
+			sinks = append(sinks, sys)
+		}
+		o.CopyOSC52 = len(sinks) == 0
+	case config.ClipboardTmux:
+		if inTmux {
+			sinks = append(sinks, clipboard.TmuxBuffer{Target: local.target})
+		}
+	case config.ClipboardOSC52:
+		o.CopyOSC52 = true
+	}
+	if len(sinks) > 0 {
+		o.Copy = sinks
+	}
+
+	for _, name := range cfg.ImagePasteKeys {
+		enc, err := config.KeyEncodings(name)
+		if err != nil {
+			return err
+		}
+		o.PasteKeys = append(o.PasteKeys, enc...)
+	}
+	if len(o.PasteKeys) > 0 && !o.ReadOnly {
+		o.Images = sys
+		ro := rpcclient.Options{Addr: o.Addr, Host: o.Host, Version: o.Version}
+		o.PutImage = func(ctx context.Context, png []byte) (*wire.PutImageResult, error) {
+			return rpcclient.PutImage(ctx, ro, png)
+		}
+	}
+	return nil
+}
+
+// multiSink sets every clipboard it holds.
+type multiSink []viewer.TextSink
+
+func (m multiSink) SetText(ctx context.Context, text []byte) error {
+	var errs []error
+	for _, s := range m {
+		errs = append(errs, s.SetText(ctx, text))
+	}
+	return errors.Join(errs...)
 }

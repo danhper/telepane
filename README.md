@@ -145,6 +145,45 @@ screen arrive last.
   the tmux pane the viewer runs in). `0` turns it off: the viewer then stays on
   the alternate screen and never touches your scrollback.
 
+### Clipboard and bell
+
+What a remote program copies (with OSC 52, as editors, shells and agent TUIs
+do) lands on this machine's clipboard, and its bells ring here. With the
+default `viewer.clipboard = "auto"`:
+
+- inside tmux, the copy becomes a tmux buffer, and tmux passes it on to your
+  terminal as its `set-clipboard` option says;
+- the system clipboard is set too when there is a tool for it (`pbcopy` on
+  macOS; `wl-copy` under Wayland, `xclip` or `xsel` under X11);
+- outside tmux with no such tool (an ssh session), the viewer sends the copy to
+  your terminal as an OSC 52.
+
+`"tmux"` uses the tmux buffer only, `"osc52"` the terminal only, and `"off"`
+nothing. The remote tmux's own `set-clipboard` does not matter. A read-only
+viewer gets copies too: they are your own data. Copies over 1 MiB are dropped,
+and bells are limited to two a second.
+
+### Pasting images
+
+Agent TUIs (Claude Code, Codex, opencode) paste an image with Ctrl+V by
+reading the clipboard of the machine they run on, which is not the one your
+image is on. In a viewer, Ctrl+V first looks at this machine's clipboard. If it
+holds an image (PNG, or TIFF converted on macOS), the image is uploaded to the
+remote host, stored under `<runtime>/paste/<sha256>.png` (the 20 newest are
+kept) and put on the remote clipboard, and then Ctrl+V is sent: the agent finds
+the image where it looks. Keys typed meanwhile wait and keep their order. With
+no image, Ctrl+V goes through at once.
+
+When the remote host has no clipboard the daemon can reach (a headless server,
+or a Linux daemon without a Wayland or X11 display), the viewer types the
+image's path instead of Ctrl+V, as a bracketed paste when the program asked for
+one; Claude Code and Codex attach an image given by path. An upload that takes
+longer than 5 s gives up and sends Ctrl+V alone; images over 20 MiB are not
+sent. `viewer.image_paste_keys` sets the keys (`["ctrl+v"]` by default; `[]`
+turns this off).
+
+### Notifications
+
 `notify` is for hooks that run in a pane (an agent's "needs your permission"):
 the notification is shown on the machine you used last, once, and not while you
 are looking at that pane. `--pane %ID` (default `$TMUX_PANE`) says which pane it
@@ -178,6 +217,8 @@ include = ["*/panes/*.json", "*/activity/*.jsonl"]
 
 [viewer]
 scrollback = 10000           # lines of a remote pane's history kept locally; 0: none
+clipboard = "auto"           # where remote copies go: auto, tmux, osc52, off
+image_paste_keys = ["ctrl+v"] # keys that paste an image from this machine; [] : off
 
 [notify]
 route = "active"             # "active": the machine you used last; "local"; "all"

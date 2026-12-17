@@ -1,5 +1,6 @@
 // Package rpcclient calls the methods of a telepane daemon's RPC session
-// (docs/protocol.md): new-window, kill-pane, capture-pane and notify.
+// (docs/protocol.md): new-window, kill-pane, capture-pane, notify, install-binary
+// and put-image.
 package rpcclient
 
 import (
@@ -37,26 +38,54 @@ func (e *RemoteError) Error() string { return e.Msg }
 // Call sends one request on a new connection and decodes the result into
 // result, which may be nil for methods without one.
 func Call(ctx context.Context, o Options, method string, params, result any) error {
+	c, err := dial(ctx, o)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	return c.call(method, params, result)
+}
+
+// client is one RPC connection.
+type client struct {
+	o    Options
+	nc   net.Conn
+	c    *wire.Conn
+	stop func() bool
+	id   uint64
+}
+
+func dial(ctx context.Context, o Options) (*client, error) {
 	d := net.Dialer{Timeout: dialTimeout}
 	nc, err := d.DialContext(ctx, "tcp", o.Addr)
 	if err != nil {
-		return fmt.Errorf("cannot reach the telepane daemon at %s: %w", o.Addr, err)
+		return nil, fmt.Errorf("cannot reach the telepane daemon at %s: %w", o.Addr, err)
 	}
-	defer nc.Close()
+	cl := &client{o: o, nc: nc, c: wire.NewConn(nc)}
 	// Unblocks a read when the caller gives up.
-	defer context.AfterFunc(ctx, func() { _ = nc.Close() })()
+	cl.stop = context.AfterFunc(ctx, func() { _ = nc.Close() })
 	_ = nc.SetDeadline(time.Now().Add(callTimeout))
-
-	c := wire.NewConn(nc)
-	defer c.Close()
-	if _, err := wire.ClientHandshake(c, &wire.Hello{Kind: wire.KindRPC, Host: o.Host, Version: o.Version}); err != nil {
+	if _, err := wire.ClientHandshake(cl.c, &wire.Hello{Kind: wire.KindRPC, Host: o.Host, Version: o.Version}); err != nil {
+		cl.close()
 		if errors.Is(err, wire.ErrRejected) {
-			return fmt.Errorf("the telepane daemon at %s refused the request: %w", o.Addr, err)
+			return nil, fmt.Errorf("the telepane daemon at %s refused the request: %w", o.Addr, err)
 		}
-		return fmt.Errorf("talking to the telepane daemon at %s: %w", o.Addr, err)
+		return nil, fmt.Errorf("talking to the telepane daemon at %s: %w", o.Addr, err)
 	}
+	return cl, nil
+}
 
-	req := &wire.Request{ID: 1, Method: method}
+func (cl *client) close() {
+	cl.stop()
+	cl.c.Close()
+	_ = cl.nc.Close()
+}
+
+// call sends one request and waits for its answer, within callTimeout.
+func (cl *client) call(method string, params, result any) error {
+	_ = cl.nc.SetDeadline(time.Now().Add(callTimeout))
+	cl.id++
+	req := &wire.Request{ID: cl.id, Method: method}
 	if params != nil {
 		raw, err := wire.Marshal(params)
 		if err != nil {
@@ -64,13 +93,14 @@ func Call(ctx context.Context, o Options, method string, params, result any) err
 		}
 		req.Params = raw
 	}
-	if err := c.Write(req); err != nil {
-		return fmt.Errorf("sending %s to %s: %w", method, o.Addr, err)
+	addr := cl.o.Addr
+	if err := cl.c.Write(req); err != nil {
+		return fmt.Errorf("sending %s to %s: %w", method, addr, err)
 	}
 	for {
-		m, err := c.Read()
+		m, err := cl.c.Read()
 		if err != nil {
-			return fmt.Errorf("waiting for %s from %s: %w", method, o.Addr, err)
+			return fmt.Errorf("waiting for %s from %s: %w", method, addr, err)
 		}
 		resp, ok := m.(*wire.Response)
 		if !ok || resp.ID != req.ID {
@@ -86,6 +116,33 @@ func Call(ctx context.Context, o Options, method string, params, result any) err
 		}
 		return nil
 	}
+}
+
+// PutImage uploads a PNG image to the daemon, in chunks of wire.ImageChunk
+// bytes on one connection, and returns where the daemon stored it and whether
+// it is on the daemon host's clipboard.
+func PutImage(ctx context.Context, o Options, png []byte) (*wire.PutImageResult, error) {
+	if len(png) == 0 || len(png) > wire.MaxImage {
+		return nil, fmt.Errorf("image of %d bytes is not between 1 and %d bytes", len(png), wire.MaxImage)
+	}
+	c, err := dial(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	var res wire.PutImageResult
+	for off := 0; off < len(png); off += wire.ImageChunk {
+		end := min(off+wire.ImageChunk, len(png))
+		p := wire.PutImageParams{Size: int64(len(png)), Offset: int64(off), Data: png[off:end]}
+		res = wire.PutImageResult{}
+		if err := c.call(wire.MethodPutImage, p, &res); err != nil {
+			return nil, err
+		}
+	}
+	if res.Path == "" {
+		return nil, errors.New("the daemon did not say where it stored the image")
+	}
+	return &res, nil
 }
 
 // NewWindow creates a window on the daemon's tmux server.

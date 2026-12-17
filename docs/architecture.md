@@ -37,7 +37,9 @@ the last frame it sent. A burst of output on the remote cannot delay keystrokes.
 | `internal/tmuxctl` | Talks to tmux: one-shot commands, control-mode client, capture, input, sizing. |
 | `internal/frame` | Frame diffing and painting a frame onto a terminal. No tmux, no network. |
 | `internal/server` | Daemon side: listener, attach sessions, pin registry, RPC. |
-| `internal/viewer` | Client side of attach: raw terminal, painting, input, reconnect. |
+| `internal/viewer` | Client side of attach: raw terminal, painting, input, reconnect, clipboard and image paste. |
+| `internal/clipboard` | The local machine's clipboard through command-line tools, and tmux buffers. |
+| `internal/rpcclient` | Calls the daemon's RPC methods. |
 | `internal/tailnet` | Tailscale peer discovery and caller identity. |
 | `internal/fleet` | Publishes this host's pane inventory, subscribes to peers, writes the local cache. |
 | `internal/service` | systemd user unit and launchd agent install. |
@@ -47,7 +49,9 @@ the last frame it sent. A burst of output on the remote cannot delay keystrokes.
 
 Dependency direction: `wire` and `config` are leaves. `tmuxctl` and `frame` depend
 on `wire`. `server` depends on `tmuxctl`, `frame`, `wire`. `viewer` depends on
-`frame`, `wire`. Nothing depends on `cli` except `cmd/telepane`.
+`frame`, `wire`. `clipboard` depends on `tmuxctl`; only `cli` uses it, and hands
+it to `viewer` and `server` behind their own interfaces, so their tests never
+touch a real clipboard. Nothing depends on `cli` except `cmd/telepane`.
 
 ## Attach, end to end
 
@@ -84,8 +88,9 @@ telepane requires tmux 3.8 or later on a host. The viewer side needs no tmux.
 1. **Output notifications are per session.** A control-mode client only receives
    `%output` for panes in windows linked to the session it is attached to
    (`control_write_output`). So each attach session runs its own control client,
-   attached to the pane's session with the `ignore-size` flag. `%output` is used
-   only as a "pane changed" signal; its payload is not interpreted.
+   attached to the pane's session with the `ignore-size` flag. `%output` is a
+   "pane changed" signal, and its payload is scanned only for bells and OSC 52
+   (fact 13).
 2. **Never stall tmux.** If every attached client is a control client that cannot
    take more output, tmux stops reading from the pane and the program in it
    blocks (`server_client_check_pane_buffer`). Therefore: the control client's
@@ -148,6 +153,19 @@ telepane requires tmux 3.8 or later on a host. The viewer side needs no tmux.
     scrollback. ED 3 drops the scrollback and leaves the screen alone. ED 2
     makes tmux (`scroll-on-clear`, on by default) move the rows in use to the
     history before it erases them; other terminals differ.
+13. **`%output` carries the pane's raw bytes.** The payload is what the
+    program wrote, before tmux parsed it: escape sequences tmux consumes
+    itself (OSC 52, BEL, titles) are there. tmux writes each byte below 0x20
+    and the backslash as `\ooo` (three octal digits) and every other byte as
+    it is, UTF-8 included (`control_append_data`). One write of the program
+    can be split over several `%output` lines, so a sequence can be cut
+    anywhere. This holds whatever `set-clipboard` is; with it `on`, tmux also
+    makes a buffer of an OSC 52 and sends `%paste-buffer-changed`, but that
+    notification names no pane and also fires for buffers made at the desk,
+    so telepane does not use it. Checked by running `printf` with OSC 52 (BEL
+    and ST ended), BEL, a title and backslashes in a pane of a scratch 3.8a
+    server and reading a control client's output, with `set-clipboard` off,
+    on and external; `TestSignalsFromOutput` keeps it true.
 
 ## Sizing
 
@@ -344,6 +362,56 @@ in which a mode entered since is missed. The input queue of a session is
 bounded (1 MiB); when it is full the session stops reading from the viewer, so a
 fast sender is slowed down instead of growing the daemon.
 
+## Clipboard and bell
+
+Programs copy with OSC 52 and ring with BEL. In a remote pane both only reach
+the remote tmux, which is not where the user is. The session's control client
+already receives the pane's raw output (fact 13), so the reader goroutine
+streams each `%output` payload of the session's pane, as it reads it, through
+an unescaper and a small scanner. The scanner knows just enough of the escape
+sequence grammar to tell a BEL that rings from one that ends an OSC or APC
+(inside DCS, SOS and PM a BEL is data), and an OSC 52 from any other string. It
+keeps at most the base64 of 1 MiB of an OSC 52 and skips a larger one whole.
+Queries (`?`) are ignored, and a bell less than 500 ms after the last one
+reported is not reported. Found signals go into a channel of four; when it is
+full they are dropped, so the reader never waits (fact 2). The session turns
+them into `Event{bell}` and `Event{clipboard}`, for read-only viewers too.
+
+The viewer writes BEL to its terminal on `bell`. On `clipboard` it hands the
+text to a copier goroutine with a one-slot, latest-wins queue, so the paint
+loop never waits for a clipboard tool. By default (`viewer.clipboard =
+"auto"`) the copier puts the text in a buffer of the tmux the viewer runs in
+(`load-buffer -w -`, which also hands it to the outer terminal as the user's
+`set-clipboard` says) and on the system clipboard when a tool for it exists;
+outside tmux with no tool the viewer writes an OSC 52 to its terminal itself.
+
+## Image paste
+
+Agent TUIs paste an image by reading the clipboard of the machine they run
+on. For a viewer that is the wrong machine, so the viewer moves the image
+first:
+
+1. Input containing a paste key (`viewer.image_paste_keys`, default Ctrl+V,
+   matched in its legacy, CSI u and modifyOtherKeys encodings, and not inside
+   a bracketed paste) is split there: what precedes the key is sent, the key
+   and everything typed after it are held, in order.
+2. A goroutine reads the local clipboard for an image (macOS: one `osascript`
+   JXA call, about 60 ms, that returns the pasteboard's PNG, or its TIFF
+   converted, and is told the last change count so that an unchanged
+   pasteboard is not read again; Linux: `wl-paste --list-types` or `xclip -t
+   TARGETS`, then the PNG). No image: the key goes at once.
+3. An image not uploaded before is sent with `put-image` on a separate RPC
+   connection (see protocol.md). The daemon stores it and tries its own
+   clipboard (macOS: JXA; Linux: `wl-copy`, else `xclip`, with a Wayland or X11
+   display from its environment or found among the sockets in
+   `$XDG_RUNTIME_DIR` and `/tmp/.X11-unix`).
+4. If the image is on the remote clipboard, the held key is sent and the agent
+   reads the image itself. Otherwise the viewer sends the image's path instead
+   of the key, as a bracketed paste when the pane has mode 2004; agents attach
+   an image given by path. Then the held input follows.
+5. A paste that is not done after 5 s sends the key alone and shows a notice.
+   Images over 20 MiB are not sent.
+
 ## Fleet
 
 Each daemon polls `tmux list-panes -a` (cheap, no control client, so it does not
@@ -450,7 +518,7 @@ notification to the local daemon, which shows it on the machine you used last.
    and service scaffolding.
 2. Attach end to end over TCP for one pane: frames, input, modes, sizing,
    reconnect. End-to-end tests and a latency benchmark over a simulated bad link.
-3. Scrollback sync for programs that use the main screen (done), clipboard,
-   notification routing, image paste, `new --host`, `open`.
+3. Scrollback sync for programs that use the main screen (done), clipboard and
+   bell (done), notification routing, image paste (done), `new --host`, `open`.
 4. tmux-agents integration: host badge and remote rows in the sidebar.
 5. If the benchmark calls for it: QUIC transport, local echo prediction.
