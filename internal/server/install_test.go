@@ -249,7 +249,10 @@ func TestInstallBinaryStalledUploadIsDropped(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if res, resp := g.upload("b", bin, wire.InstallChunkSize); res == nil {
+	// Another upload may start: "a" no longer holds the daemon. Only its first
+	// chunk is sent, since the 50 ms idle limit would be shorter than the gap
+	// between chunks on a loaded machine.
+	if res, resp := g.send(wire.InstallBinaryParams{Upload: "b", Data: bin[:100], Size: int64(len(bin)), SHA256: sum[:]}); res == nil {
 		t.Errorf("new upload after the timeout: %s", resp.Error)
 	}
 }
