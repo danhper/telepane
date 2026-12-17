@@ -30,9 +30,13 @@ type HostFile struct {
 	// LastSeen is the unix time we last heard from the host, 0 if never.
 	LastSeen int64 `json:"last_seen"`
 	// Error says why the link is down; empty while connected.
-	Error       string     `json:"error,omitempty"`
-	Version     string     `json:"version"`
-	TmuxVersion string     `json:"tmux_version"`
+	Error       string `json:"error,omitempty"`
+	Version     string `json:"version"`
+	TmuxVersion string `json:"tmux_version"`
+	// OS and Arch are the host's runtime.GOOS and runtime.GOARCH; empty for a
+	// daemon from before they were reported.
+	OS          string     `json:"os,omitempty"`
+	Arch        string     `json:"arch,omitempty"`
 	TmuxRunning bool       `json:"tmux_running"`
 	Seq         uint64     `json:"seq"`
 	Time        int64      `json:"time"`

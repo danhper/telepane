@@ -22,6 +22,8 @@ type hostsEntry struct {
 	Error       string `json:"error,omitempty"`
 	LastSeen    int64  `json:"last_seen"`
 	Version     string `json:"version"`
+	OS          string `json:"os,omitempty"`
+	Arch        string `json:"arch,omitempty"`
 	TmuxVersion string `json:"tmux_version"`
 	Panes       int    `json:"panes"`
 }
@@ -42,7 +44,7 @@ func newHostsCmd() *cobra.Command {
 			for _, h := range hosts {
 				entries = append(entries, hostsEntry{
 					Host: h.Host, Addr: h.Addr, Connected: h.Connected, Error: h.Error,
-					LastSeen: h.LastSeen, Version: h.Version, TmuxVersion: h.TmuxVersion, Panes: len(h.Panes),
+					LastSeen: h.LastSeen, Version: h.Version, OS: h.OS, Arch: h.Arch, TmuxVersion: h.TmuxVersion, Panes: len(h.Panes),
 				})
 			}
 			out := cmd.OutOrStdout()
@@ -65,7 +67,7 @@ func printHosts(w io.Writer, entries []hostsEntry) {
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	fmt.Fprintln(tw, "HOST\tADDRESS\tSTATE\tLAST SEEN\tTELEPANE\tTMUX\tPANES")
+	fmt.Fprintln(tw, "HOST\tADDRESS\tSTATE\tLAST SEEN\tTELEPANE\tPLATFORM\tTMUX\tPANES")
 	for _, e := range entries {
 		state := "connected"
 		if !e.Connected {
@@ -77,8 +79,8 @@ func printHosts(w io.Writer, entries []hostsEntry) {
 				}
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\n", clean(e.Host), clean(e.Addr), state,
-			ago(e.LastSeen), clean(e.Version), clean(e.TmuxVersion), e.Panes)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n", clean(e.Host), clean(e.Addr), state,
+			ago(e.LastSeen), clean(e.Version), platform(e), clean(e.TmuxVersion), e.Panes)
 	}
 	_ = tw.Flush()
 }
@@ -89,4 +91,12 @@ func printHosts(w io.Writer, entries []hostsEntry) {
 func isDialTimeout(msg string) bool {
 	return strings.Contains(msg, "dial ") &&
 		(strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "deadline exceeded"))
+}
+
+// platform is "os/arch", or "-" for a daemon too old to report it.
+func platform(e hostsEntry) string {
+	if e.OS == "" {
+		return "-"
+	}
+	return clean(e.OS) + "/" + clean(e.Arch)
 }
