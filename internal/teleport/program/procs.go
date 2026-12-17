@@ -30,9 +30,7 @@ func List(ctx context.Context, tty string) ([]Proc, error) {
 	if !ttyRe.MatchString(tty) {
 		return nil, fmt.Errorf("invalid tty %q", tty)
 	}
-	// Only options that procps and BSD ps both accept, so one invocation works
-	// on Linux and macOS.
-	cmd := exec.CommandContext(ctx, "ps", "-o", "pid=,ppid=,pgid=,tpgid=,args=", "-t", strings.TrimPrefix(tty, "/dev/"))
+	cmd := exec.CommandContext(ctx, "ps", psArgs(tty)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -47,6 +45,17 @@ func List(ctx context.Context, tty string) ([]Proc, error) {
 		}
 	}
 	return parsePS(string(out))
+}
+
+// psArgs is the argument list of the ps invocation. It only uses options that
+// procps and BSD ps both accept, so one invocation works on Linux and macOS:
+// BSD ps takes everything after the first "=" of an -o argument as the
+// column's header, so each column gets its own -o; and -ww stops ps cutting
+// args to the terminal width.
+func psArgs(tty string) []string {
+	return []string{"-ww",
+		"-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "tpgid=", "-o", "args=",
+		"-t", strings.TrimPrefix(tty, "/dev/")}
 }
 
 // parsePS parses the output of the ps invocation used by List.
@@ -220,6 +229,20 @@ func Detect(procs []Proc, panePID, ignorePID int) (*Program, error) {
 	if root, in := byPID[panePID]; in {
 		rk, _ := classify(root.Args)
 		prog.RootShell = rk == KindShell
+	}
+
+	// A shell below a program that is not a shell (vim's :shell or :!, sudo -s)
+	// is not the pane's own shell: moving the pane would kill that program or
+	// lose the shell's context.
+	if kind == KindShell && owner.PID != panePID {
+		for _, a := range ancestorsOf(byPID, owner) {
+			if k, n := classify(a.Args); k == "" {
+				return nil, &UnsupportedError{Name: n}
+			}
+			if a.PID == panePID {
+				break
+			}
+		}
 	}
 
 	// Everything not excluded here dies with the pane.

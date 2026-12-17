@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -108,12 +109,48 @@ func TestFindClaudeSession(t *testing.T) {
 			t.Errorf("%+v %v", s, err)
 		}
 	})
-	t.Run("ambiguous glob", func(t *testing.T) {
-		write(t, filepath.Join(def, "projects", "a", id2+".jsonl"), "")
-		write(t, filepath.Join(def, "projects", "b", id2+".jsonl"), "")
+	t.Run("ambiguous scan", func(t *testing.T) {
+		a := filepath.Join(def, "projects", "a", id2+".jsonl")
+		b := filepath.Join(def, "projects", "b", id2+".jsonl")
+		write(t, a, "")
+		write(t, b, "")
 		s, err := FindClaudeSession(43, "claude", map[string]string{}, noEnv, home)
-		if err != nil || s.Transcript != "" {
+		if err == nil || s != nil {
+			t.Fatalf("want error, got %+v %v", s, err)
+		}
+		for _, want := range []string{a, b, "several project directories"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q lacks %q", err, want)
+			}
+		}
+	})
+	t.Run("slug match wins over other directories", func(t *testing.T) {
+		write(t, filepath.Join(def, "sessions", "44.json"), sessionJSON(id2, "/w/x", "idle"))
+		tr := filepath.Join(def, "projects", "-w-x", id2+".jsonl")
+		write(t, tr, "")
+		s, err := FindClaudeSession(44, "claude", map[string]string{}, noEnv, home)
+		if err != nil || s.Transcript != tr {
 			t.Errorf("%+v %v", s, err)
+		}
+	})
+	t.Run("config dir with glob metacharacters", func(t *testing.T) {
+		odd := filepath.Join(t.TempDir(), "cfg[1]*?")
+		write(t, filepath.Join(odd, "sessions", "45.json"), sessionJSON(id1, "/w/y", "idle"))
+		bySlug := filepath.Join(odd, "projects", "-w-y", id1+".jsonl")
+		write(t, bySlug, "")
+		env := map[string]string{"CLAUDE_CONFIG_DIR": odd}
+		s, err := FindClaudeSession(45, "claude", env, noEnv, home)
+		if err != nil || s.Transcript != bySlug {
+			t.Errorf("by slug: %+v %v", s, err)
+		}
+		if err := os.Remove(bySlug); err != nil {
+			t.Fatal(err)
+		}
+		scanned := filepath.Join(odd, "projects", "-moved", id1+".jsonl")
+		write(t, scanned, "")
+		s, err = FindClaudeSession(45, "claude", env, noEnv, home)
+		if err != nil || s.Transcript != scanned {
+			t.Errorf("by scan: %+v %v", s, err)
 		}
 	})
 	for _, args := range []string{

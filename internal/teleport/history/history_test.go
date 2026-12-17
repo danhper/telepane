@@ -131,6 +131,9 @@ func TestNormalize(t *testing.T) {
 		{"state carries to next line", "\x1b[31;1mx\ny\n", "\x1b[31;1mx\x1b[0m\n\x1b[0;1;31my\x1b[0m\n"},
 		{"link", "\x1b]8;;http://x\x1b\\a\nb\x1b]8;;\x1b\\\n",
 			"\x1b]8;;http://x\x1b\\a\x1b]8;;\x1b\\\n\x1b]8;;http://x\x1b\\b\x1b]8;;\x1b\\\n"},
+		{"overline 5:3 becomes 53", "\x1b[1;5:3mx\x1b[0m\n", "\x1b[1;53mx\x1b[0m\n"},
+		{"overline alone, then carried", "\x1b[5:3mx\ny\n", "\x1b[53mx\x1b[0m\n\x1b[0;53my\x1b[0m\n"},
+		{"colour sub-parameters untouched", "\x1b[38:5:3mx\x1b[0m 5:3\n", "\x1b[38:5:3mx\x1b[0m 5:3\n"},
 	}
 	for _, c := range cases {
 		if got := string(normalize([]byte(c.in), 1<<20)); got != c.want {
@@ -375,5 +378,34 @@ func TestReplayLeavesCleanTerminal(t *testing.T) {
 		if !strings.HasPrefix(row, "X") {
 			t.Errorf("%s: next line does not start at column 0: %q", name, row)
 		}
+	}
+}
+
+func TestOverlineRoundTrip(t *testing.T) {
+	srv := tmuxtest.Start(t)
+	src := source(t, srv, 80, 24, `
+printf 'plain\n'
+printf '\033[53mover\033[0m after\n'
+printf '\033[53mstays open\n'
+printf 'carried\033[0m\n'
+printf 'done\n'
+`)
+	data := capture(t, srv, src, 1<<20)
+	if strings.Contains(string(data), "5:3") {
+		t.Fatalf("raw 5:3 left in %q", data)
+	}
+	n := above(srv, src)
+	dst := replayInto(t, srv, data, 80, 24, "")
+	if got := above(srv, dst); got != n {
+		t.Fatalf("rows above the cursor: %d, want %d", got, n)
+	}
+	for i := n - 5; i < n; i++ {
+		w, g := rowEsc(srv, src, i), rowEsc(srv, dst, i)
+		if w != g {
+			t.Errorf("row %d differs:\nsource %q\ntarget %q", i, w, g)
+		}
+	}
+	if !strings.Contains(rowEsc(srv, dst, n-4), "5:3") {
+		t.Errorf("overline lost: %q", rowEsc(srv, dst, n-4))
 	}
 }

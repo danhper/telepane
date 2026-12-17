@@ -335,7 +335,7 @@ What each call guarantees:
   also writes `meta.json` in the staging directory (see below). A blob over
   `wire.MaxTeleportBlob` (512 MiB) fails the export. Whatever the export made is
   removed when it fails.
-- **`teleport-read`** returns at most `wire.TeleportChunk` (4 MiB) bytes of a
+- **`teleport-read`** returns at most `wire.TeleportChunk` (256 KiB) bytes of a
   blob from `offset`; `eof` says they reach the end of the file. Reading at or
   past the end gives no data and `eof`.
 - **`teleport-write`** appends to a blob on the target, creating the staging
@@ -390,12 +390,14 @@ What each call guarantees:
   - A branch of the pane's name on the target has no commit that the pane's
     lacks (its tip is the pane's commit or an ancestor of it): the target does
     not move a branch to a place that loses commits.
-  - The collision check: no file that the change creates exists already. git
+  - The collision check: no file that the change creates exists already,
+    unless the target's HEAD tracks it. git
     does not refuse to overwrite an ignored file, and a clean `status` does not
     show one, so the target looks for them itself. It walks every leading
     component of each new path, so an ignored file or a symlink where the
-    snapshot needs a directory is a collision. A tracked file that becomes a
-    directory is not, since the change removes it.
+    snapshot needs a directory is a collision. What HEAD tracks is not, since
+    the change replaces it: a tracked file that becomes a directory, or a
+    tracked directory that becomes a file and holds nothing else.
 
   The second phase changes the work tree: `checkout` (with
   `--no-overwrite-ignore`), `read-tree -m -u` and `reset`, all with hooks
@@ -444,8 +446,14 @@ What each call guarantees:
 
 Any other name is an error. The scrollback is cut to its newest 16 MiB.
 
-**Chunking.** A blob moves in chunks of at most `wire.TeleportChunk` (4 MiB),
-so that no message nears the 16 MiB limit. The client calls `teleport-read` at
+**One daemon.** Source and target keep their files under the same id, so
+they must be two daemons. The client compares the addresses its two
+connections reached, not the names it was given, since two names can lead to
+one daemon, and refuses when they are the same.
+
+**Chunking.** A blob moves in chunks of at most `wire.TeleportChunk` (256 KiB),
+small enough to cross a slow link within the 10 s a daemon gives each write
+(a bundle is compressed already, so the stream's compression does not help). The client calls `teleport-read` at
 offsets 0, n, 2n, ... and passes each chunk to `teleport-write` at the same
 offset, until `eof`, and fails the teleport when the bytes it moved are not
 the blob's `size`. Each call has the usual 30 s limit; `teleport-prepare`,

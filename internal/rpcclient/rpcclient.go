@@ -224,3 +224,6 @@ func (c *Conn) Call(method string, params, result any, timeout time.Duration) er
 
 // Close ends the connection.
 func (c *Conn) Close() { c.cl.close() }
+
+// RemoteAddr is the address the connection reached, after name resolution.
+func (c *Conn) RemoteAddr() string { return c.cl.nc.RemoteAddr().String() }

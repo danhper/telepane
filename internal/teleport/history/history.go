@@ -160,6 +160,7 @@ func (s *state) prefix() string {
 // s as it is after the line. The result starts in, and ends in, the terminal's
 // defaults.
 func (s *state) line(raw string) string {
+	raw = fixOverline(raw)
 	prefix := s.prefix()
 	keep := 0                      // end of the last cell that is not a trailing blank
 	keepPlain := len(s.attrs) == 0 // whether no attribute is set at keep
@@ -212,6 +213,44 @@ func (s *state) line(raw string) string {
 		out += linkClose
 	}
 	return out
+}
+
+// fixOverline rewrites the parameter 5:3, which is how tmux prints overline
+// (53) and which terminals read as blink, to 53 in the SGR sequences of raw.
+// Only a whole parameter is rewritten: 38:5:3 and text are left alone.
+func fixOverline(raw string) string {
+	if !strings.Contains(raw, "5:3") {
+		return raw
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw); {
+		if raw[i] != 0x1b || i+1 >= len(raw) || raw[i+1] != '[' {
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		j := i + 2
+		for j < len(raw) && (raw[j] < 0x40 || raw[j] > 0x7e) {
+			j++
+		}
+		if j >= len(raw) || raw[j] != 'm' {
+			end := min(j+1, len(raw))
+			b.WriteString(raw[i:end])
+			i = end
+			continue
+		}
+		parts := strings.Split(raw[i+2:j], ";")
+		for k, p := range parts {
+			if p == "5:3" {
+				parts[k] = "53"
+			}
+		}
+		b.WriteString("\x1b[")
+		b.WriteString(strings.Join(parts, ";"))
+		b.WriteByte('m')
+		i = j + 1
+	}
+	return b.String()
 }
 
 // apply updates the attributes with the parameters of one SGR sequence.

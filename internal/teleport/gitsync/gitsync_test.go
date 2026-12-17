@@ -777,3 +777,185 @@ func TestSnapshotHeadMoved(t *testing.T) {
 		t.Error("ref written")
 	}
 }
+
+// ignoreOnTarget makes git on the target ignore the patterns.
+func ignoreOnTarget(t *testing.T, tgt string, patterns ...string) {
+	t.Helper()
+	write(t, tgt, ".git/info/exclude", strings.Join(patterns, "\n")+"\n", 0o644)
+}
+
+func TestTrackedFileDeletedAndReaddedIsNotCollision(t *testing.T) {
+	for _, shape := range []string{"file", "child"} {
+		t.Run(shape, func(t *testing.T) {
+			src, tgt := newPair(t)
+			write(t, src, "notes.txt", "n\n", 0o644)
+			commitAll(t, src, "add notes")
+			g(t, tgt, "pull", "-q")
+			g(t, src, "rm", "-q", "notes.txt")
+			g(t, src, "commit", "-q", "-m", "rm notes")
+			if shape == "file" {
+				write(t, src, "notes.txt", "again\n", 0o644)
+			} else {
+				write(t, src, "notes.txt/x", "x\n", 0o644)
+			}
+			if _, err := roundTrip(t, src, tgt); err != nil {
+				t.Fatal(err)
+			}
+			sameTrees(t, src, tgt)
+		})
+	}
+}
+
+func TestTrackedDirectoryReplacedByFileOrSymlink(t *testing.T) {
+	for _, kind := range []string{"file", "symlink"} {
+		for _, mode := range []string{"snapshot", "behind"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				src, tgt := newPair(t)
+				if err := os.RemoveAll(filepath.Join(src, "dir")); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "file" {
+					write(t, src, "dir", "now a file\n", 0o644)
+				} else if err := os.Symlink("a.txt", filepath.Join(src, "dir")); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "behind" {
+					commitAll(t, src, "swap")
+					write(t, src, "u.txt", "u\n", 0o644)
+				}
+				if _, err := roundTrip(t, src, tgt); err != nil {
+					t.Fatal(err)
+				}
+				sameTrees(t, src, tgt)
+			})
+		}
+	}
+}
+
+func TestTrackedDirectoryWithIgnoredFileReplacedIsRefused(t *testing.T) {
+	src, tgt := newPair(t)
+	if err := os.RemoveAll(filepath.Join(src, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, src, "dir", "now a file\n", 0o644)
+	write(t, tgt, "dir/ignored.txt", "precious\n", 0o644)
+	if d, err := Dirty(context.Background(), tgt); err != nil || d {
+		t.Fatalf("setup: dirty=%v err=%v", d, err)
+	}
+	before := capture(t, tgt)
+	_, err := roundTrip(t, src, tgt)
+	wantRefused(t, tgt, before, err, "would be overwritten")
+	b, _ := os.ReadFile(filepath.Join(tgt, "dir", "ignored.txt"))
+	if string(b) != "precious\n" {
+		t.Errorf("ignored file changed: %q", b)
+	}
+}
+
+func TestUntrackedFileCollisionStillRefused(t *testing.T) {
+	src, tgt := newPair(t)
+	write(t, src, "new.txt", "from source\n", 0o644)
+	ignoreOnTarget(t, tgt, "new.txt")
+	write(t, tgt, "new.txt", "precious\n", 0o644)
+	before := capture(t, tgt)
+	_, err := roundTrip(t, src, tgt)
+	wantRefused(t, tgt, before, err, "would be overwritten")
+}
+
+func TestIgnoredFileAndSymlinkWhereDirectoryNeeded(t *testing.T) {
+	for _, kind := range []string{"file", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			src, tgt := newPair(t)
+			write(t, src, "cfg/x", "x\n", 0o644)
+			ignoreOnTarget(t, tgt, "cfg")
+			if kind == "file" {
+				write(t, tgt, "cfg", "precious\n", 0o644)
+			} else if err := os.Symlink("a.txt", filepath.Join(tgt, "cfg")); err != nil {
+				t.Fatal(err)
+			}
+			before := capture(t, tgt)
+			_, err := roundTrip(t, src, tgt)
+			wantRefused(t, tgt, before, err, "would be overwritten")
+		})
+	}
+}
+
+func TestMatchName(t *testing.T) {
+	names := []string{"Foo.txt", "bar", "Bar"}
+	for want, exp := range map[string]string{
+		"Foo.txt": "Foo.txt", "foo.txt": "Foo.txt", "bar": "bar", "BAR": "bar", "baz": "baz",
+	} {
+		if got := matchName(names, want); got != exp {
+			t.Errorf("matchName(%q) = %q, want %q", want, got, exp)
+		}
+	}
+}
+
+func TestForceStagedIgnoredFileDoesNotTravel(t *testing.T) {
+	src, tgt := newPair(t)
+	write(t, src, ".gitignore", "ignored.txt\nlocal.env\n", 0o644)
+	commitAll(t, src, "ignore local.env")
+	g(t, tgt, "pull", "-q")
+	write(t, src, "local.env", "secret\n", 0o644)
+	g(t, src, "add", "-f", "local.env")
+	write(t, src, "a.txt", "modified\n", 0o644)
+	staged := g(t, src, "diff", "--cached", "--name-only")
+	if staged != "local.env" {
+		t.Fatalf("setup: staged = %q", staged)
+	}
+	if _, err := roundTrip(t, src, tgt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(tgt, "local.env")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("local.env travelled: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(tgt, "a.txt")); string(b) != "modified\n" {
+		t.Errorf("a.txt = %q", b)
+	}
+	if got := g(t, src, "diff", "--cached", "--name-only"); got != staged {
+		t.Errorf("source index changed: %q", got)
+	}
+	if b, _ := os.ReadFile(filepath.Join(src, "local.env")); string(b) != "secret\n" {
+		t.Errorf("source file changed: %q", b)
+	}
+}
+
+func TestIgnoredButCommittedFileTravels(t *testing.T) {
+	src, tgt := newPair(t)
+	write(t, src, "kept.env", "v1\n", 0o644)
+	g(t, src, "add", "-f", "kept.env")
+	write(t, src, ".gitignore", "ignored.txt\nkept.env\n", 0o644)
+	commitAll(t, src, "commit ignored file")
+	g(t, tgt, "pull", "-q")
+	write(t, src, "kept.env", "v2\n", 0o644)
+	if _, err := roundTrip(t, src, tgt); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(tgt, "kept.env")); string(b) != "v2\n" {
+		t.Errorf("kept.env = %q", b)
+	}
+}
+
+// An edit that keeps a file's size, made in the second the index was written,
+// is only seen because git reads again every file that is not older than the
+// index. The snapshot's private copy of the index must keep that property.
+func TestSameSecondSameSizeEdit(t *testing.T) {
+	src, tgt := newPair(t)
+	write(t, src, "a.txt", "v2\n", 0o644)
+	commitAll(t, src, "second")
+	write(t, src, "a.txt", "v3\n", 0o644)
+	// Make the race certain: the file and the index carry the same time.
+	index := filepath.Join(src, ".git", "index")
+	st, err := os.Stat(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// git only reads a file again when its recorded time is not older than
+	// the index, so the commit must have recorded this time as well.
+	if err := os.Chtimes(filepath.Join(src, "a.txt"), st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := roundTrip(t, src, tgt); err != nil {
+		t.Fatal(err)
+	}
+	sameTrees(t, src, tgt)
+}

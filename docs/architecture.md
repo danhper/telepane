@@ -540,9 +540,11 @@ agent) is in `inspect` or `prepare`, which change nothing.
 
 ### What runs in the pane
 
-`program.List` runs `ps -o pid=,ppid=,pgid=,tpgid=,args= -t <tty>` for the
-pane's tty (`#{pane_tty}`). Only options that the Linux and the BSD `ps` both
-accept are used, so one invocation works on both.
+`program.List` runs `ps -ww -o pid= -o ppid= -o pgid= -o tpgid= -o args= -t
+<tty>` for the pane's tty (`#{pane_tty}`). Each column has its own `-o`: the
+BSD `ps` takes everything after the first `=` of one `-o` as that column's
+header. `-ww` keeps long command lines whole. Only options that the Linux and
+the BSD `ps` both accept are used, so one invocation works on both.
 
 `program.Detect` takes the terminal's foreground process group (`tpgid`, read
 from the pane's first process) and its leader as the program. If the leader
@@ -564,6 +566,13 @@ is among the ancestors, the nearest one is the program instead of the parent:
 a `telepane teleport` run from the shell tool of an agent names the agent and
 not the shell that the tool started. Any other `telepane` in the foreground is
 refused as an unsupported program.
+
+A shell is only the pane's program when nothing but shells is above it. When
+the shell in the foreground is not the pane's first process and one of its
+ancestors on the terminal is neither a shell nor an agent, that ancestor is
+the program, and it is refused by name: the shell of an editor's `:!` or
+`:shell`, or the one under `sudo -s`, would otherwise pass for an idle shell
+and the editor would be killed with the pane.
 
 **Other programs.** `Detect` also reports `Others`: the base names (sorted,
 without duplicates) of every other process on the pane's terminal. They are
@@ -594,8 +603,10 @@ the first to find the second.
   `-`, per UTF-16 code unit because Claude Code is JavaScript: a character
   outside the BMP becomes two dashes. The transcript is looked up there
   first. If it is not there (the `cwd` is unknown, or changed since the
-  transcript was created), every project directory is searched, and the file
-  is used only when exactly one has that name.
+  transcript was created), every project directory is searched. One match
+  is used. Several are an error that lists them: taking none would start a
+  new conversation on the target and then close the pane that has the real
+  one.
 - `status` of `busy` means the agent is working on a turn. The export is refused
   then unless `--force`, because the turn in progress would be lost. The same
   check runs again before the old pane is closed (see Failure). Without the
@@ -641,7 +652,14 @@ branches: copy the index to a temporary file (or `read-tree HEAD` when there is
 none) and use it as `GIT_INDEX_FILE`, so that the staging below leaves the
 user's staging area alone; `add -A` puts every changed, deleted and untracked
 file, ignored ones left out, into that private index; `write-tree` gives the
-tree. When the tree is HEAD's, the snapshot is HEAD. Otherwise `commit-tree`
+tree. Two details keep that tree honest. The copy of the index gets the
+original's modification time: git trusts an entry whose file is older than the
+index and reads again one that is not, and a fresh copy is newer than every
+file, so an edit of the same size made in the second the index was written
+would be left out. And entries that are ignored and not in HEAD (a file staged
+with `add -f`) are taken out of the private index: ignored files do not
+travel, and on the target such a file would end up untracked and ignored,
+where the verification cannot see it. When the tree is HEAD's, the snapshot is HEAD. Otherwise `commit-tree`
 makes a commit with HEAD as its only parent, by the author `telepane`. It is
 kept alive by the hidden ref `refs/telepane/teleport/<id>` only while the
 bundle is made, and the ref is deleted as soon as the bundle is written, or
@@ -712,11 +730,17 @@ word (a file that the target's ignore rules cover, for instance;
 `checkout` gets `--no-overwrite-ignore` as a second guard). A clean `status` does not show ignored files, so git alone cannot be relied
 on to refuse. So the check lists the files added between the target's HEAD and
 the source's HEAD, and between the source's HEAD and the snapshot
-(`diff-tree --diff-filter=A`), and refuses if any exists on disk. For each it
-walks every leading component of the path: an ignored file or a symlink where
-the snapshot needs a directory is a collision as well. A file that the
-target's HEAD tracks and that becomes a directory is not, since the change
-removes it.
+(`diff-tree --diff-filter=A`), and refuses if any exists on disk and is not
+tracked by the target's HEAD. For each it walks every component of the path:
+an ignored file or a symlink where the snapshot needs a directory is a
+collision as well. What the target's HEAD tracks is git's to replace, so it is
+never a collision: a tracked file that becomes a directory, a tracked file
+that the pane's commit deletes and the snapshot adds again, and a tracked
+directory that becomes a file, unless that directory also holds something
+untracked or ignored. The name on disk is compared with what HEAD tracks as
+the directory listing spells it, so that a rename that only changes case is
+not refused on a file system that ignores case (this part has not been run on
+such a file system).
 
 **Not moved.** Ignored files do not travel: they are mostly build output and
 caches, and there is no way to tell which of them the target should have.

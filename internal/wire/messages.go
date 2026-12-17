@@ -305,7 +305,9 @@ const (
 // Limits of the teleport methods.
 const (
 	// TeleportChunk is the most blob bytes one request or response carries.
-	TeleportChunk = 4 << 20
+	// It is small because a daemon gives every write 10 s: a chunk has to
+	// get through a slow link in that time, and a bundle does not compress.
+	TeleportChunk = 256 << 10
 	// MaxTeleportBlob is the largest blob a daemon takes or offers.
 	MaxTeleportBlob = 512 << 20
 	// MaxTeleportHave is the most commit ids a prepare result lists.

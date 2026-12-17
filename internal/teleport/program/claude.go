@@ -116,11 +116,22 @@ func FindClaudeSession(pid int, args string, env map[string]string, fallbackEnv 
 		}
 	}
 	// The cwd may be unknown or may have changed since the transcript was
-	// created, so look in every project directory.
-	if matches, _ := filepath.Glob(filepath.Join(projects, "*", s.ID+".jsonl")); len(matches) == 1 {
-		if st, err := os.Stat(matches[0]); err == nil && st.Mode().IsRegular() {
-			s.Transcript = matches[0]
+	// created, so look in every project directory. ReadDir rather than Glob:
+	// the config directory may contain glob metacharacters.
+	entries, _ := os.ReadDir(projects)
+	var matches []string
+	for _, e := range entries {
+		p := filepath.Join(projects, e.Name(), s.ID+".jsonl")
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			matches = append(matches, p)
 		}
+	}
+	switch len(matches) {
+	case 0:
+	case 1:
+		s.Transcript = matches[0]
+	default:
+		return nil, fmt.Errorf("the transcript of session %s exists in several project directories and telepane cannot tell which one the pane uses: %s", s.ID, strings.Join(matches, ", "))
 	}
 	return s, nil
 }

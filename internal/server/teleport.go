@@ -71,10 +71,19 @@ func (i *inspected) meta(pane string) (teleportMetaFile, error) {
 }
 
 func (s *Server) home() (string, error) {
-	if s.o.Home != "" {
-		return s.o.Home, nil
+	home := s.o.Home
+	if home == "" {
+		var err error
+		if home, err = os.UserHomeDir(); err != nil {
+			return "", err
+		}
 	}
-	return os.UserHomeDir()
+	// Panes and git report physical paths, so a home that is reached
+	// through a symlink would never be a prefix of them.
+	if r, err := filepath.EvalSymlinks(home); err == nil {
+		home = r
+	}
+	return home, nil
 }
 
 // teleportPath returns the directory that holds the files of teleport id.
@@ -251,6 +260,9 @@ func (s *Server) teleportInspect(ctx context.Context, p wire.TeleportInspectPara
 // teleportExport snapshots a pane into files that the caller then reads. It
 // changes nothing that the pane or its work tree can see.
 func (s *Server) teleportExport(ctx context.Context, p wire.TeleportInspectParams) (res *wire.TeleportExportResult, err error) {
+	if len(p.Have) > wire.MaxTeleportHave {
+		return nil, fmt.Errorf("%d commits listed, over the limit of %d", len(p.Have), wire.MaxTeleportHave)
+	}
 	s.tpMu.Lock()
 	defer s.tpMu.Unlock()
 	s.sweepTeleports()
@@ -510,6 +522,9 @@ func (s *Server) land(ctx context.Context, ins wire.TeleportInspectResult, dirFl
 			l.claudeDir, l.claudeEnv = filepath.Clean(d), true
 		}
 		if c.ConfigSet {
+			if !filepath.IsAbs(c.ConfigDir) {
+				return nil, fmt.Errorf("configuration directory %q is not an absolute path", c.ConfigDir)
+			}
 			l.claudeEnv = true
 			l.claudeDir = mapHome(c.ConfigDir, ins.Home, home)
 			if st, err := os.Stat(l.claudeDir); err != nil || !st.IsDir() {
@@ -605,6 +620,14 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 		}
 		resume = true
 	}
+	// A step that fails from here on must still say where the conversation
+	// that was replaced went: a second attempt finds nothing to replace.
+	fail := func(err error) error {
+		if out.Backup == "" {
+			return err
+		}
+		return fmt.Errorf("%w. The conversation that session %s had on %s was replaced all the same; it is kept as %s", err, ins.Claude.Session, s.host, out.Backup)
+	}
 	if g := ins.Git; g != nil {
 		if g.Snapshot == "" {
 			return nil, errors.New("the export has no snapshot of the work tree")
@@ -614,20 +637,24 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 		})
 		var partial *gitsync.PartialError
 		if errors.As(err, &partial) {
-			return nil, fmt.Errorf("the work tree %s on %s was only partly brought to the pane's state: %w. What the pane had is kept there as the commit %s; look at 'git status' there before trying again", l.root, s.host, partial.Err, partial.Ref)
+			return nil, fail(fmt.Errorf("the work tree %s on %s was only partly brought to the pane's state: %w. What the pane had is kept there as the commit %s; look at 'git status' there before trying again", l.root, s.host, partial.Err, partial.Ref))
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s on %s: %w", l.root, s.host, err)
+			return nil, fail(fmt.Errorf("%s on %s: %w", l.root, s.host, err))
 		}
 	}
 
 	nw := wire.NewWindowParams{Dir: l.dir, Session: p.Session}
+	// keepHistory reports that the pane's first process reads the scrollback
+	// file and removes it.
+	keepHistory := false
 	var typed string
 	var agent []string
 	switch ins.Kind {
 	case wire.TeleportKindShell:
 		if path := have[wire.TeleportHistory]; path != "" {
 			nw.Command = []string{exe, teleportRunCommand, "--history", path}
+			keepHistory = true
 		}
 	case wire.TeleportKindClaude:
 		if l.claudeEnv {
@@ -648,7 +675,7 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 	}
 	res, err := s.newWindow(ctx, nw)
 	if err != nil {
-		return nil, err
+		return nil, fail(err)
 	}
 	out.Pane, out.Window, out.Session, out.Started = res.Pane, res.Window, res.Session, true
 	if typed != "" {
@@ -663,7 +690,7 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 	}
 	// The scrollback stays for the pane's first process, which removes it.
 	for name, path := range have {
-		if name != wire.TeleportHistory || len(nw.Command) == 0 {
+		if name != wire.TeleportHistory || !keepHistory {
 			_ = os.Remove(path)
 		}
 	}
@@ -741,12 +768,18 @@ func (s *Server) teleportFinish(ctx context.Context, p wire.TeleportFinishParams
 	if p.Pane != "" && !paneIDRE.MatchString(p.Pane) {
 		return fmt.Errorf("%q is not a pane id", p.Pane)
 	}
+	if strings.ContainsFunc(p.Viewer+p.ViewerAddr, isControl) {
+		return errors.New("viewer target contains control characters")
+	}
+	// One lock over the check and the removal: of two requests to finish
+	// the same teleport, the second finds no export and leaves the pane.
+	s.tpMu.Lock()
 	if p.Pane != "" {
 		if err := s.stillExported(ctx, p); err != nil {
+			s.tpMu.Unlock()
 			return err
 		}
 	}
-	s.tpMu.Lock()
 	s.dropTeleport(p.ID)
 	s.tpMu.Unlock()
 	switch {
@@ -755,9 +788,6 @@ func (s *Server) teleportFinish(ctx context.Context, p wire.TeleportFinishParams
 	case p.Viewer == "":
 		_, err := s.o.Target.Run(ctx, "kill-pane", "-t", p.Pane)
 		return err
-	}
-	if strings.ContainsFunc(p.Viewer+p.ViewerAddr, isControl) {
-		return errors.New("viewer target contains control characters")
 	}
 	exe, err := s.o.Install.withDefaults().Executable()
 	if err != nil {

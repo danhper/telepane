@@ -253,7 +253,19 @@ func worktreeTree(ctx context.Context, root string) (string, error) {
 
 	switch data, err := os.ReadFile(indexPath); {
 	case err == nil:
+		st, err := os.Stat(indexPath)
+		if err != nil {
+			return "", err
+		}
 		if err := os.WriteFile(tmpIndex, data, 0o600); err != nil {
+			return "", err
+		}
+		// git trusts an index entry whose file is older than the index
+		// itself, and reads again a file that is not: that is how it sees
+		// an edit of the same size made in the second the index was
+		// written. A copy is newer than every file, so it gets the
+		// original's time, or such an edit would be left out.
+		if err := os.Chtimes(tmpIndex, st.ModTime(), st.ModTime()); err != nil {
 			return "", err
 		}
 	case errors.Is(err, os.ErrNotExist):
@@ -266,11 +278,48 @@ func worktreeTree(ctx context.Context, root string) (string, error) {
 	if _, _, err := run(ctx, root, env, "", "add", "-A"); err != nil {
 		return "", err
 	}
+	if err := dropIgnoredNotInHead(ctx, root, env); err != nil {
+		return "", err
+	}
 	treeOut, _, err := run(ctx, root, env, "", "write-tree")
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(treeOut), nil
+}
+
+// dropIgnoredNotInHead removes from the private index the entries that are
+// ignored and not in HEAD, such as a file staged with "git add -f". Ignored
+// files do not travel, and the target would otherwise end up with it untracked
+// and ignored, which verification cannot see. Ignored files that HEAD tracks
+// stay: their changes must travel.
+func dropIgnoredNotInHead(ctx context.Context, root string, env []string) error {
+	s, _, err := run(ctx, root, env, "", "ls-files", "-c", "-i", "--exclude-standard", "-z")
+	if err != nil {
+		return err
+	}
+	if s == "" {
+		return nil
+	}
+	h, _, err := run(ctx, root, nil, "", "ls-tree", "-r", "-z", "--name-only", "HEAD")
+	if err != nil {
+		return err
+	}
+	inHead := map[string]bool{}
+	for _, p := range strings.Split(h, "\x00") {
+		inHead[p] = true
+	}
+	var drop strings.Builder
+	for _, p := range strings.Split(s, "\x00") {
+		if p != "" && !inHead[p] {
+			drop.WriteString(p + "\x00")
+		}
+	}
+	if drop.Len() == 0 {
+		return nil
+	}
+	_, _, err = run(ctx, root, env, drop.String(), "update-index", "--force-remove", "-z", "--stdin")
+	return err
 }
 
 // Snapshot records the work tree as a commit whose parent is head and points
@@ -656,14 +705,17 @@ func checkNotSparse(ctx context.Context, root string) error {
 }
 
 // checkCollisions refuses when a file the apply would create already exists
-// on disk, or when a leading directory of one is a file or symlink that git
-// would replace. The tree is clean, so such a path is ignored and untracked,
-// and git would overwrite it without complaint.
+// on disk and is not tracked in cur, the commit the target has checked out, or
+// when a leading directory of one is such a file or symlink. The tree is
+// clean, so such a path is untracked-and-ignored and git would overwrite it
+// without complaint. Anything tracked in cur is left to git, which removes or
+// replaces it as part of the checkout.
 func checkCollisions(ctx context.Context, root, cur string, a Apply) error {
 	pairs := [][2]string{{a.Head, a.Snapshot}}
 	if cur != a.Head {
 		pairs = append(pairs, [2]string{cur, a.Head})
 	}
+	var tr *tracker
 	for _, p := range pairs {
 		if p[0] == p[1] {
 			continue
@@ -676,7 +728,13 @@ func checkCollisions(ctx context.Context, root, cur string, a Apply) error {
 			if name == "" {
 				continue
 			}
-			if err := checkPath(ctx, root, p[0], name); err != nil {
+			if tr == nil {
+				// Read once: there can be thousands of added paths.
+				if tr, err = newTracker(ctx, root, cur); err != nil {
+					return err
+				}
+			}
+			if err := tr.checkPath(ctx, name); err != nil {
 				return err
 			}
 		}
@@ -684,30 +742,106 @@ func checkCollisions(ctx context.Context, root, cur string, a Apply) error {
 	return nil
 }
 
-// checkPath walks name from the root down. from is the commit the work tree
-// matches before the change: a non-directory component tracked there is going
-// away with the change, anything else is in the way.
-func checkPath(ctx context.Context, root, from, name string) error {
+// tracker answers what is tracked in the commit the target has checked out.
+type tracker struct {
+	root    string
+	paths   map[string]string   // path -> object type ("blob", "tree", "commit")
+	listing map[string][]string // directory (relative) -> entry names on disk
+}
+
+func newTracker(ctx context.Context, root, cur string) (*tracker, error) {
+	s, _, err := run(ctx, root, nil, "", "ls-tree", "-r", "-t", "-z", cur)
+	if err != nil {
+		return nil, err
+	}
+	t := &tracker{root: root, paths: map[string]string{}, listing: map[string][]string{}}
+	for _, ent := range strings.Split(s, "\x00") {
+		meta, path, ok := strings.Cut(ent, "\t")
+		if !ok {
+			continue
+		}
+		if f := strings.Fields(meta); len(f) >= 2 {
+			t.paths[path] = f[1]
+		}
+	}
+	return t, nil
+}
+
+// matchName returns the entry of names that is want: the exact name if there is
+// one, otherwise the entry differing only by case, which is how a
+// case-insensitive file system answers for a name spelled differently. It
+// returns want when nothing matches.
+func matchName(names []string, want string) string {
+	folded := ""
+	for _, n := range names {
+		if n == want {
+			return n
+		}
+		if folded == "" && strings.EqualFold(n, want) {
+			folded = n
+		}
+	}
+	if folded != "" {
+		return folded
+	}
+	return want
+}
+
+// actualName returns the spelling of rel's last component as stored on disk.
+func (t *tracker) actualName(dir, want string) (string, error) {
+	names, ok := t.listing[dir]
+	if !ok {
+		ents, err := os.ReadDir(filepath.Join(t.root, dir))
+		if err != nil {
+			return "", err
+		}
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+		t.listing[dir] = names
+	}
+	return matchName(names, want), nil
+}
+
+// checkPath walks name from the root down. Components that exist and are
+// tracked in cur are not collisions: git handles them. A leading component
+// that is a file or symlink not tracked in cur, a final component that is such
+// a file, or a final directory holding anything not tracked in cur (untracked
+// or ignored, at any depth) would be overwritten silently.
+func (t *tracker) checkPath(ctx context.Context, name string) error {
 	parts := strings.Split(name, "/")
-	for i := range parts {
-		rel := strings.Join(parts[:i+1], "/")
-		fi, err := os.Lstat(filepath.Join(root, rel))
+	actual := "" // on-disk spelling of the components walked so far
+	for i, part := range parts {
+		last := i == len(parts)-1
+		fi, err := os.Lstat(filepath.Join(t.root, actual, part))
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if i < len(parts)-1 {
-			if fi.IsDir() {
-				continue
+		onDisk, err := t.actualName(actual, part)
+		if err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(filepath.Join(actual, onDisk))
+		typ := t.paths[rel]
+		switch {
+		case !fi.IsDir():
+			if typ == "blob" {
+				return nil // tracked file or link, git replaces it
 			}
-			tracked, err := out(ctx, root, "ls-tree", "--name-only", from, "--", rel)
+		case !last:
+			actual = rel
+			continue
+		case typ == "tree":
+			// Only files tracked in cur are removed by the checkout.
+			other, err := out(ctx, t.root, "ls-files", "-o", "--directory", "-z", "--", rel)
 			if err != nil {
 				return err
 			}
-			if tracked != "" {
-				return nil // a tracked file or link replaced by a directory
+			if other == "" {
+				return nil
 			}
 		}
 		return fmt.Errorf("untracked or ignored file %q on this machine would be overwritten", rel)

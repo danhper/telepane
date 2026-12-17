@@ -41,6 +41,28 @@ func TestParsePS(t *testing.T) {
 	}
 }
 
+func TestPSArgs(t *testing.T) {
+	args := psArgs("/dev/pts/3")
+	o, ww := 0, false
+	for i, a := range args {
+		switch a {
+		case "-ww":
+			ww = true
+		case "-o":
+			o++
+			if i+1 >= len(args) || !strings.HasSuffix(args[i+1], "=") || strings.Contains(strings.TrimSuffix(args[i+1], "="), "=") || strings.Contains(args[i+1], ",") {
+				t.Errorf("bad -o argument in %v", args)
+			}
+		}
+	}
+	if !ww || o != 5 {
+		t.Errorf("want -ww and five -o, got %v", args)
+	}
+	if args[len(args)-2] != "-t" || args[len(args)-1] != "pts/3" {
+		t.Errorf("tty not last: %v", args)
+	}
+}
+
 func TestListRejectsBadTTY(t *testing.T) {
 	for _, tty := range []string{"", "pts/3", "/dev/pts/3; rm", "/etc/passwd", "/dev/"} {
 		if _, err := List(context.Background(), tty); err == nil {
@@ -307,6 +329,65 @@ func TestDetect(t *testing.T) {
 			procs:   []Proc{{100, 1, 100, 500, "bash"}},
 			pane:    100,
 			wantErr: true,
+		},
+		{
+			name: "program shelling out to telepane via sh -c",
+			procs: []Proc{
+				{100, 1, 100, 300, "zsh"},
+				{200, 100, 200, 300, "vim notes.txt"},
+				{300, 200, 300, 300, "sh -c telepane teleport --to x"},
+				{301, 300, 300, 300, "telepane teleport --to x"},
+			},
+			pane: 100, ign: 301, unsupp: "vim",
+		},
+		{
+			name: "nearest unsupported ancestor is named",
+			procs: []Proc{
+				{100, 1, 100, 300, "zsh"},
+				{150, 100, 150, 300, "tmux"},
+				{200, 150, 200, 300, "vim"},
+				{300, 200, 300, 300, "sh -c telepane teleport"},
+				{301, 300, 300, 300, "telepane teleport"},
+			},
+			pane: 100, ign: 301, unsupp: "vim",
+		},
+		{
+			name: "idle shell inside vim",
+			procs: []Proc{
+				{100, 1, 100, 300, "zsh"},
+				{200, 100, 200, 300, "vim"},
+				{300, 200, 300, 300, "bash"},
+			},
+			pane: 100, unsupp: "vim",
+		},
+		{
+			name: "nested plain shells stay a shell",
+			procs: []Proc{
+				{100, 1, 100, 300, "-zsh"},
+				{200, 100, 200, 300, "bash"},
+				{300, 200, 300, 300, "fish"},
+			},
+			pane: 100,
+			want: &Program{KindShell, 300, "fish", true, nil},
+		},
+		{
+			name: "nested shells with telepane typed in the innermost",
+			procs: []Proc{
+				{100, 1, 100, 300, "-zsh"},
+				{200, 100, 200, 300, "bash"},
+				{300, 200, 300, 300, "telepane teleport"},
+			},
+			pane: 100, ign: 300,
+			want: &Program{KindShell, 200, "bash", true, nil},
+		},
+		{
+			name: "root shell under sudo -s",
+			procs: []Proc{
+				{100, 1, 100, 300, "zsh"},
+				{200, 100, 200, 300, "sudo -s"},
+				{300, 200, 300, 300, "bash"},
+			},
+			pane: 100, unsupp: "sudo",
 		},
 	}
 	for _, tc := range tests {

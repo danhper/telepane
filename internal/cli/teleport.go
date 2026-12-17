@@ -68,7 +68,7 @@ left running next to its copy.`,
 	}
 	cmd.Flags().StringVar(&f.to, "to", "", "the machine to move the pane to")
 	cmd.Flags().StringVar(&f.toAddr, "to-addr", "", "address HOST:PORT of the daemon to move the pane to")
-	cmd.Flags().StringVar(&f.addr, "addr", "", "address HOST:PORT of the daemon that has the pane")
+	cmd.Flags().StringVar(&f.addr, "addr", "", "address HOST:PORT of the daemon that has the pane; with a TARGET that names no host, of this machine's daemon")
 	cmd.Flags().StringVar(&f.dir, "dir", "", "absolute directory on HOST that stands for the pane's directory")
 	cmd.Flags().StringVar(&f.session, "session", "", "tmux session on HOST")
 	cmd.Flags().BoolVar(&f.keep, "keep", false, "leave the pane running where it is")
@@ -108,17 +108,17 @@ func resolveTeleportSource(ctx context.Context, target string, f teleportFlags) 
 			return nil, err
 		}
 	}
+	// A target without a host is a pane of this machine, and --addr then
+	// says where this machine's daemon listens. A named host is this machine
+	// when it has its name, or its daemon's address: the OS host name and the
+	// tailnet name can differ.
 	src.local = host == "" || strings.EqualFold(host, shortLocalHostname())
-	src.self = src.local && src.pane == os.Getenv("TMUX_PANE")
 	switch {
 	case f.addr != "":
 		src.addr = f.addr
-	case src.local:
-		cfg, err := loadConfig()
-		if err != nil {
-			return nil, err
-		}
-		if src.addr, err = localDaemonAddr(ctx, cfg); err != nil {
+	case host == "":
+		var err error
+		if src.addr, err = thisDaemonAddr(ctx); err != nil {
 			return nil, err
 		}
 	default:
@@ -126,8 +126,21 @@ func resolveTeleportSource(ctx context.Context, target string, f teleportFlags) 
 		if src.addr, err = daemonAddr("", host); err != nil {
 			return nil, err
 		}
+		if here, err := thisDaemonAddr(ctx); err == nil && here == src.addr {
+			src.local = true
+		}
 	}
+	src.self = src.local && src.pane == os.Getenv("TMUX_PANE")
 	return src, nil
+}
+
+// thisDaemonAddr is the address of this machine's own daemon.
+func thisDaemonAddr(ctx context.Context) (string, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return "", err
+	}
+	return localDaemonAddr(ctx, cfg)
 }
 
 func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
@@ -167,6 +180,16 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 		return err
 	}
 	defer to.Close()
+	// Two names can lead to one daemon, which the addresses as given do not
+	// show. Both ends of a teleport share the id, so they must not share
+	// the daemon that keeps files under it.
+	if from.RemoteAddr() == to.RemoteAddr() {
+		return errors.New("the pane is already on that machine")
+	}
+	toLocal := strings.EqualFold(f.to, shortLocalHostname())
+	if here, err := thisDaemonAddr(ctx); err == nil && here == toAddr {
+		toLocal = true
+	}
 
 	// Nothing changes anywhere until both sides have said they can do it.
 	ip := wire.TeleportInspectParams{Pane: src.pane, Force: f.force, NoHistory: f.noHistory}
@@ -241,6 +264,15 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	default:
 		fin.Pane = src.pane
 	}
+	// Killing the pane this command runs in kills the command: what is to
+	// happen after that has to happen before.
+	opened := false
+	if src.self && fin.Pane != "" && !viewer && !f.noOpen && !toLocal {
+		if local, ok, err := localTmuxFromEnv(); err == nil && ok {
+			_, _ = openWindow(ctx, local, newTarget, f.toAddr, "", true)
+			opened = true
+		}
+	}
 	if err := from.Call(wire.MethodTeleportFinish, fin, nil, 0); err != nil {
 		if fin.Pane == "" {
 			return err
@@ -248,11 +280,11 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 		drop(from)
 		return fmt.Errorf("the pane was recreated on %s as %s, and the old one was not closed: %w", toName, newTarget, err)
 	}
-	if viewer || f.noOpen || f.keep && src.local {
+	if viewer || opened || f.noOpen || toLocal || f.keep && src.local {
 		return nil
 	}
 	local, ok, err := localTmuxFromEnv()
-	if err != nil || !ok || strings.EqualFold(f.to, shortLocalHostname()) {
+	if err != nil || !ok {
 		return err
 	}
 	_, err = openWindow(ctx, local, newTarget, f.toAddr, "", true)
