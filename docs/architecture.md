@@ -43,6 +43,8 @@ the last frame it sent. A burst of output on the remote cannot delay keystrokes.
 | `internal/tailnet` | Tailscale peer discovery and caller identity. |
 | `internal/fleet` | Publishes this host's pane inventory, subscribes to peers, writes the local cache. |
 | `internal/service` | systemd user unit and launchd agent install. |
+| `internal/install` | Atomic replacement of an executable, platform and checksum checks, release archive extraction. |
+| `internal/release` | Fetches telepane binaries from GitHub releases (gh or API) or builds them from source. |
 | `internal/tmuxtest` | Test helper that starts an isolated tmux server. |
 
 Dependency direction: `wire` and `config` are leaves. `tmuxctl` and `frame` depend
@@ -453,6 +455,62 @@ The tailnet access policy must also let the daemons reach each other on TCP
 port 29808. `telepane doctor` dials every online peer and says whether the
 connection was refused (no daemon), timed out (probably the policy) or the
 handshake was rejected.
+
+## Updates
+
+Machines can run different versions, and an old daemon answers "unknown
+method" to new requests, so there is one command that updates the fleet:
+`telepane update`. Binaries come from GitHub releases of the private repository
+(built by `.github/workflows/release.yml` on a `v*` tag: four archives and a
+`checksums.txt`), through the `gh` CLI or the REST API (`internal/release`), or
+from a local cross-compile with `--from-build`. The checksum is verified before
+anything is installed.
+
+`internal/install` replaces an executable atomically: write a hidden file next
+to it, fsync, keep the old one as `<binary>.old` (a hard link, so there is no
+moment without a binary), rename over it. The local machine does this itself and
+restarts its service through `internal/service`. Other machines are updated
+through their daemons with the chunked `install-binary` request
+(`docs/protocol.md`); the daemon checks the checksum and the platform and, when
+it runs under systemd or launchd, exits with status 1 after replying so that
+`Restart=on-failure` or `KeepAlive` starts the new binary. Each daemon's version
+and platform reach the other daemons in the handshake and the inventory, are
+stored in the host cache, and feed `telepane hosts`, the plan of
+`telepane update` and the version check of `telepane doctor`. A daemon that
+does not report a platform is too old to be updated remotely.
+
+## Notifications
+
+Agents raise notifications ("needs your permission") on the machine they run
+on, which is often not the one you are sitting at. `telepane notify` sends the
+notification to the local daemon, which shows it on the machine you used last.
+
+- **Activity.** Each daemon polls `list-clients` next to its pane polling and
+  takes the latest `#{client_activity}` of the regular clients (control-mode
+  clients, such as the daemons' own, are skipped). It is published as
+  `Inventory.active_at`, rounded down to 5 s and republished only when the
+  rounded value changes, so typing does not resend the inventory. A host with
+  no attached client has 0. Subscribers keep it in the host cache file, so a
+  daemon can pick a host without asking anyone.
+- **Routing.** With `notify.route = "active"` (default) the daemon that gets the
+  request picks the online host, itself included, with the latest `active_at`;
+  itself on a tie. If every host was last used longer ago than
+  `notify.away_after` (10 min), the user is away and it shows the notification
+  itself. It calls the chosen host's `notify` (2 s per call); if that fails it
+  tries the next most recently used host and ends with itself, so a
+  notification is shown exactly once and is not lost to a dead peer. `"local"`
+  never routes; `"all"` shows it on every online host.
+- **Suppression.** The host that is to show a notification first looks, with
+  one `list-clients` call, for a client used in the last 30 s whose current pane
+  is the source pane (when the source is this host) or a window whose
+  `@telepane_target` is `host:%pane`, that is a telepane viewer of it. You are
+  already looking at it, so nothing is shown and no other host is tried.
+- **Dedup.** A key seen in the last 30 s is dropped, so a hook that fires
+  twice, or on two paths, shows one notification.
+- **Why this way.** The activity needs no new connection or message: it rides
+  on the inventory every host already sends. The decision is made by the first
+  daemon rather than by the sender, so that hooks stay a single command that
+  works with only the local daemon running, and falls back to showing it there.
 
 ## Milestones
 

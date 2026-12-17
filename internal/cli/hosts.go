@@ -16,12 +16,16 @@ import (
 func init() { register(newHostsCmd) }
 
 type hostsEntry struct {
-	Host        string `json:"host"`
-	Addr        string `json:"addr"`
-	Connected   bool   `json:"connected"`
-	Error       string `json:"error,omitempty"`
-	LastSeen    int64  `json:"last_seen"`
+	Host      string `json:"host"`
+	Addr      string `json:"addr"`
+	Connected bool   `json:"connected"`
+	Error     string `json:"error,omitempty"`
+	LastSeen  int64  `json:"last_seen"`
+	// ActiveAt is when the user last used the host, 0 when nobody is attached.
+	ActiveAt    int64  `json:"active_at"`
 	Version     string `json:"version"`
+	OS          string `json:"os,omitempty"`
+	Arch        string `json:"arch,omitempty"`
 	TmuxVersion string `json:"tmux_version"`
 	Panes       int    `json:"panes"`
 }
@@ -42,7 +46,7 @@ func newHostsCmd() *cobra.Command {
 			for _, h := range hosts {
 				entries = append(entries, hostsEntry{
 					Host: h.Host, Addr: h.Addr, Connected: h.Connected, Error: h.Error,
-					LastSeen: h.LastSeen, Version: h.Version, TmuxVersion: h.TmuxVersion, Panes: len(h.Panes),
+					LastSeen: h.LastSeen, ActiveAt: h.ActiveAt, Version: h.Version, OS: h.OS, Arch: h.Arch, TmuxVersion: h.TmuxVersion, Panes: len(h.Panes),
 				})
 			}
 			out := cmd.OutOrStdout()
@@ -65,7 +69,7 @@ func printHosts(w io.Writer, entries []hostsEntry) {
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	fmt.Fprintln(tw, "HOST\tADDRESS\tSTATE\tLAST SEEN\tTELEPANE\tTMUX\tPANES")
+	fmt.Fprintln(tw, "HOST\tADDRESS\tSTATE\tLAST SEEN\tACTIVE\tTELEPANE\tPLATFORM\tTMUX\tPANES")
 	for _, e := range entries {
 		state := "connected"
 		if !e.Connected {
@@ -77,8 +81,8 @@ func printHosts(w io.Writer, entries []hostsEntry) {
 				}
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\n", clean(e.Host), clean(e.Addr), state,
-			ago(e.LastSeen), clean(e.Version), clean(e.TmuxVersion), e.Panes)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n", clean(e.Host), clean(e.Addr), state,
+			ago(e.LastSeen), activeAgo(e.ActiveAt), clean(e.Version), platform(e), clean(e.TmuxVersion), e.Panes)
 	}
 	_ = tw.Flush()
 }
@@ -89,4 +93,20 @@ func printHosts(w io.Writer, entries []hostsEntry) {
 func isDialTimeout(msg string) bool {
 	return strings.Contains(msg, "dial ") &&
 		(strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "deadline exceeded"))
+}
+
+// platform is "os/arch", or "-" for a daemon too old to report it.
+func platform(e hostsEntry) string {
+	if e.OS == "" {
+		return "-"
+	}
+	return clean(e.OS) + "/" + clean(e.Arch)
+}
+
+// activeAgo says when the user last used a host; "-" when nobody is attached.
+func activeAgo(t int64) string {
+	if t <= 0 {
+		return "-"
+	}
+	return ago(t)
 }

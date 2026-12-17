@@ -73,13 +73,15 @@ func samples() []Message {
 			Proto: ProtoVersion, Kind: KindAttach, Compress: true,
 			Attach: &AttachParams{Pane: "%1", Cols: 80, Rows: 24, ReadOnly: true, Scrollback: 5000},
 		},
-		&HelloAck{Proto: ProtoVersion, OK: true, Scrollback: true},
+		&HelloAck{Proto: ProtoVersion, OK: true, Scrollback: true, OS: "linux", Arch: "arm64"},
 		&Event{Kind: EventExit, Text: "pane closed"},
-		&Inventory{Host: "h", Seq: 2, Time: 5, TmuxRunning: true, Panes: []Pane{{ID: "%1", Session: "main", Cols: 80, Rows: 24, Options: map[string]string{"@pane_role": "sidebar"}}}},
+		&Inventory{Host: "h", Seq: 2, Time: 5, TmuxRunning: true, OS: "darwin", Arch: "amd64", Panes: []Pane{{ID: "%1", Session: "main", Cols: 80, Rows: 24, Options: map[string]string{"@pane_role": "sidebar"}}}},
 		&StateFile{Channel: "c", Path: "a/b.json", Data: []byte("{}"), ModTime: 1},
 		&StateFile{Channel: "c", Path: "a/b.json", Deleted: true},
 		&Request{ID: 1, Method: MethodNewWindow, Params: mustMarshal(&NewWindowParams{Dir: "/tmp", Command: []string{"sh"}})},
 		&Response{ID: 1, OK: true, Result: mustMarshal(&NewWindowResult{Pane: "%2"})},
+		&Request{ID: 2, Method: MethodInstallBinary, Params: mustMarshal(&InstallBinaryParams{Upload: "u", Offset: 4, Data: []byte("x"), Size: 9, SHA256: make([]byte, 32), Version: "v1.0.0"})},
+		&Response{ID: 2, OK: true, Result: mustMarshal(&InstallBinaryResult{Received: 5, Done: true, Restarting: true})},
 	}
 }
 

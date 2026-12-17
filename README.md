@@ -35,15 +35,57 @@ Status: early. It has end-to-end tests but little real-world use yet.
 - Tailscale on every machine, all signed in as the same user.
 - Linux or macOS.
 
-## Setup
+## Install
 
+The repository is private, so releases are fetched with the
+[`gh`](https://cli.github.com) CLI, logged in with access to it (`gh auth login`).
 On every machine:
 
 ```sh
-just install               # or: go install ./cmd/telepane
+gh api repos/danhper/telepane/contents/scripts/install.sh --jq .content | base64 -d | sh
+# or, from a checkout:  scripts/install.sh [v0.2.0]
 telepane service install   # runs `telepane daemon` as a user service
 telepane doctor            # checks tmux, Tailscale and the daemon
 ```
+
+The script picks the build for the machine (macOS or Linux, arm64 or amd64),
+checks it against the release's `checksums.txt`, and installs it to
+`~/.local/bin/telepane`, keeping the previous binary as `telepane.old`.
+
+To build from source instead (Go, no cgo): `just install`, or
+`go install ./cmd/telepane`, then `telepane service install` as above.
+
+## Update
+
+Once the daemon runs on a machine, update it, and the others, from any of them:
+
+```sh
+telepane update                      # this machine, to the latest release
+telepane update --hosts all          # and every other machine the daemon knows
+telepane update --hosts duvel,mac2 --version v0.3.0
+telepane update --dry-run --hosts all    # only show the plan
+telepane update --from-build --hosts all # build this source tree and install it
+```
+
+It shows what it will do (host, platform, current and new version) and asks
+before it does anything, unless `--yes` is given. This machine's binary is
+replaced in place and its service restarted. Other machines receive the binary
+through their daemon, which checks it is for its own platform and matches its
+checksum, replaces its own binary and restarts itself through its service
+manager; `telepane hosts` shows each machine's version and platform afterwards,
+and `telepane doctor` warns when versions differ. A machine whose daemon
+predates this feature, or that is offline, is reported and skipped: update it
+once by hand (`scripts/install.sh`), after which `telepane update` can do it.
+
+Without the `gh` CLI, `telepane update` uses the GitHub API with `GITHUB_TOKEN`
+or `GH_TOKEN`. A daemon that was started by hand rather than by the service
+manager installs the new binary but asks to be restarted by hand.
+
+Releases are published by pushing a tag (`just release v0.2.0`, run by the
+maintainer); the `release` workflow builds the four archives
+(`just release-snapshot` builds them locally into `dist/`).
+
+## Setup
 
 The daemon listens on the machine's Tailscale address only, and accepts only
 machines that belong to your Tailscale user.
@@ -74,6 +116,7 @@ telepane open duvel:%12              # same, in its own local tmux window (or fo
 telepane new --host duvel --dir /home/me/src/api -- claude
 telepane kill duvel:%12
 telepane capture --lines 5 duvel:%12   # print what a pane shows, as plain text
+telepane notify --title "Claude" "needs your permission"   # show it where you are
 ```
 
 `attach` takes over the terminal until the remote pane closes; closing the local
@@ -139,6 +182,15 @@ longer than 5 s gives up and sends Ctrl+V alone; images over 20 MiB are not
 sent. `viewer.image_paste_keys` sets the keys (`["ctrl+v"]` by default; `[]`
 turns this off).
 
+### Notifications
+
+`notify` is for hooks that run in a pane (an agent's "needs your permission"):
+the notification is shown on the machine you used last, once, and not while you
+are looking at that pane. `--pane %ID` (default `$TMUX_PANE`) says which pane it
+is about, `--key K` drops repeats within 30 s, `--local` skips the routing. It
+exits non-zero when the local daemon cannot be reached, so a hook can fall back
+to its own notifier.
+
 ## Configuration
 
 `~/.config/telepane/config.toml` is optional. Everything has a default.
@@ -167,6 +219,11 @@ include = ["*/panes/*.json", "*/activity/*.jsonl"]
 scrollback = 10000           # lines of a remote pane's history kept locally; 0: none
 clipboard = "auto"           # where remote copies go: auto, tmux, osc52, off
 image_paste_keys = ["ctrl+v"] # keys that paste an image from this machine; [] : off
+
+[notify]
+route = "active"             # "active": the machine you used last; "local"; "all"
+away_after = "10m"           # nobody used any machine for this long: show it where it was raised
+# command = ["my-notifier", "{title}", "{body}"]   # instead of osascript / notify-send
 ```
 
 `telepane config` prints what is in effect. Restart the service after a change:

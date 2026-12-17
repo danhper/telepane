@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -87,7 +88,7 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	ack := &wire.HelloAck{Host: o.Host, Version: o.Version, TmuxVersion: o.TmuxVersion}
+	ack := &wire.HelloAck{Host: o.Host, Version: o.Version, TmuxVersion: o.TmuxVersion, OS: runtime.GOOS, Arch: runtime.GOARCH}
 	reject := func(err error, reason string) error {
 		if werr := wire.Reject(conn, ack, reason); werr != nil {
 			log.Debug("reject not delivered", "err", werr)

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/danhper/telepane/internal/config"
 	"github.com/danhper/telepane/internal/fleet"
+	"github.com/danhper/telepane/internal/notify"
 	"github.com/danhper/telepane/internal/tailnet"
 	"github.com/danhper/telepane/internal/tmuxctl"
 	"github.com/danhper/telepane/internal/wire"
@@ -55,8 +57,16 @@ type Options struct {
 	ListenAddr string
 	// NoAuth skips caller identification. It is allowed only when ListenAddr
 	// is a loopback address.
-	NoAuth  bool
+	NoAuth bool
+	// Host names this daemon when NoAuth is set, since there is no tailnet to
+	// ask. Default: the short OS host name.
+	Host    string
 	Version string
+	// Install adjusts install-binary; tests replace its parts.
+	Install InstallOptions
+	// Sender shows notifications. Default: the platform's notifier, or the
+	// configured notify.command.
+	Sender notify.Sender
 	// RuntimeDir is the fleet cache root.
 	RuntimeDir string
 	// Logger defaults to one that discards everything.
@@ -82,12 +92,21 @@ type Server struct {
 
 	pub  *fleet.Publisher
 	pins *Pins
+	// notifier is set before Ready is closed.
+	notifier *notify.Router
 
 	lim limiter
 
 	// uploading is the size of the images being uploaded, all connections
 	// together.
 	uploading atomic.Int64
+	instMu    sync.Mutex
+	up        *upload
+	// stop ends Run; it is set while Run is running. restarting records that
+	// it was asked to by install-binary. stopped is closed when Run ends.
+	stop       context.CancelFunc
+	restarting atomic.Bool
+	stopped    chan struct{}
 
 	connMu  sync.Mutex
 	conns   map[net.Conn]struct{}
@@ -115,12 +134,14 @@ func New(o Options) (*Server, error) {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Server{
-		o:     o,
-		log:   log,
-		owner: fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano()),
-		ready: make(chan struct{}),
-		cache: &fleet.Cache{Dir: o.RuntimeDir},
-		conns: map[net.Conn]struct{}{},
+		o:       o,
+		log:     log,
+		owner:   fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano()),
+		ready:   make(chan struct{}),
+		cache:   &fleet.Cache{Dir: o.RuntimeDir},
+		conns:   map[net.Conn]struct{}{},
+		stop:    func() {},
+		stopped: make(chan struct{}),
 	}, nil
 }
 
@@ -156,8 +177,22 @@ func ShortHostname() string {
 	return strings.ToLower(h)
 }
 
-// Run serves until ctx ends or a fatal error occurs.
+// Run serves until ctx ends or a fatal error occurs. It returns ErrRestart
+// when a new binary was installed over this one with install-binary.
 func (s *Server) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.stop = cancel
+	defer close(s.stopped)
+	defer s.dropUpload()
+	err := s.run(ctx)
+	if err == nil && s.restarting.Load() {
+		return ErrRestart
+	}
+	return err
+}
+
+func (s *Server) run(ctx context.Context) error {
 	v, err := s.o.Target.Version(ctx)
 	switch {
 	case errors.Is(err, tmuxctl.ErrNoTmux):
@@ -170,7 +205,10 @@ func (s *Server) Run(ctx context.Context) error {
 	s.tmuxV = v.String()
 
 	if s.o.NoAuth {
-		s.host = ShortHostname()
+		s.host = s.o.Host
+		if s.host == "" {
+			s.host = ShortHostname()
+		}
 	} else {
 		self, err := s.waitSelf(ctx)
 		if err != nil {
@@ -213,6 +251,7 @@ func (s *Server) Run(ctx context.Context) error {
 		Host: s.host, Version: s.o.Version, Target: s.o.Target,
 		Options: s.o.Config.Inventory.Options, Mirrors: s.o.Config.Mirror,
 	})
+	s.notifier = s.newNotifier()
 	mgr := fleet.NewManager(fleet.ManagerOptions{
 		Network:  s.o.Network,
 		Discover: s.o.Config.Peers.Discover && s.o.Network != nil,
@@ -390,7 +429,7 @@ func (s *Server) waitHandlers() {
 
 // ack returns the HelloAck fields every reply carries.
 func (s *Server) ack() *wire.HelloAck {
-	return &wire.HelloAck{Host: s.host, Version: s.o.Version, TmuxVersion: s.tmuxV}
+	return &wire.HelloAck{Host: s.host, Version: s.o.Version, TmuxVersion: s.tmuxV, OS: runtime.GOOS, Arch: runtime.GOARCH}
 }
 
 func (s *Server) handle(ctx context.Context, nc net.Conn) {

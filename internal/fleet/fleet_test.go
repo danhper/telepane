@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,10 @@ func TestEndToEndInventory(t *testing.T) {
 	})
 	if h.Addr != ts.addr || h.Version != "v-test" || h.Seq == 0 || h.Time == 0 || h.LastSeen == 0 || h.Error != "" {
 		t.Errorf("host file = %+v", h)
+	}
+
+	if h.OS != runtime.GOOS || h.Arch != runtime.GOARCH {
+		t.Errorf("platform = %s/%s, want %s/%s", h.OS, h.Arch, runtime.GOOS, runtime.GOARCH)
 	}
 
 	w := srv.NewWindow("sleep 86400")

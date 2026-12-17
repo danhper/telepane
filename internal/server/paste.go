@@ -36,22 +36,22 @@ const (
 var pngMagic = []byte("\x89PNG\r\n\x1a\n")
 
 // upload is the image being received on one RPC connection.
-type upload struct {
+type imageUpload struct {
 	size int64
 	data []byte
 }
 
 // release gives back the memory the upload reserved.
-func (s *Server) release(u *upload) {
+func (s *Server) release(u *imageUpload) {
 	if u.size > 0 {
 		s.uploading.Add(-u.size)
 	}
-	*u = upload{}
+	*u = imageUpload{}
 }
 
 // putImage takes one chunk of an image (see wire.PutImageParams). When the
 // chunk completes the image it is stored and put on the clipboard.
-func (s *Server) putImage(ctx context.Context, u *upload, p wire.PutImageParams) (*wire.PutImageResult, error) {
+func (s *Server) putImage(ctx context.Context, u *imageUpload, p wire.PutImageParams) (*wire.PutImageResult, error) {
 	if p.Size <= 0 || p.Size > wire.MaxImage {
 		s.release(u)
 		return nil, fmt.Errorf("image size %d is not between 1 and %d bytes", p.Size, wire.MaxImage)
@@ -66,7 +66,7 @@ func (s *Server) putImage(ctx context.Context, u *upload, p wire.PutImageParams)
 			s.uploading.Add(-p.Size)
 			return nil, errors.New("too many images are being uploaded at once")
 		}
-		*u = upload{size: p.Size, data: make([]byte, 0, p.Size)}
+		*u = imageUpload{size: p.Size, data: make([]byte, 0, p.Size)}
 	}
 	switch {
 	case u.size == 0:

@@ -178,6 +178,9 @@ func (s *Subscriber) session(ctx context.Context) (connected bool, err error) {
 	if ack.TmuxVersion != "" {
 		s.hf.TmuxVersion = ack.TmuxVersion
 	}
+	if ack.OS != "" {
+		s.hf.OS, s.hf.Arch = ack.OS, ack.Arch
+	}
 	s.save()
 	s.received = map[string]bool{}
 	s.budget = newMirrorBudget()
@@ -235,12 +238,16 @@ func (s *Subscriber) apply(m wire.Message) {
 	case *wire.Inventory:
 		s.hf.Seq, s.hf.Time = m.Seq, m.Time
 		s.hf.TmuxRunning = m.TmuxRunning
+		s.hf.ActiveAt = m.ActiveAt
 		s.hf.Panes = panesToJSON(m.Panes)
 		if m.Version != "" {
 			s.hf.Version = m.Version
 		}
 		if m.TmuxVersion != "" {
 			s.hf.TmuxVersion = m.TmuxVersion
+		}
+		if m.OS != "" {
+			s.hf.OS, s.hf.Arch = m.OS, m.Arch
 		}
 		s.save()
 	case *wire.StateFile:

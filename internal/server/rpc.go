@@ -21,7 +21,7 @@ var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // serveRPC answers requests until the connection ends. Requests are handled
 // one at a time, in order.
 func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
-	var up upload
+	var up imageUpload
 	defer s.release(&up)
 	for {
 		m, err := c.Read()
@@ -34,20 +34,26 @@ func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
 				return
 			}
 		case *wire.Request:
-			resp := s.dispatch(ctx, m, &up)
+			resp, after := s.dispatch(ctx, m, &up)
 			if !resp.OK {
 				log.Info("rpc failed", "method", m.Method, "err", resp.Error)
 			}
 			if c.Write(resp) != nil {
 				return
 			}
+			if after != nil {
+				after()
+			}
 		}
 	}
 }
 
-func (s *Server) dispatch(ctx context.Context, req *wire.Request, up *upload) *wire.Response {
+// dispatch runs a request. up holds the connection's image upload. The
+// returned func, when not nil, runs once the response has been written.
+func (s *Server) dispatch(ctx context.Context, req *wire.Request, up *imageUpload) (*wire.Response, func()) {
 	resp := &wire.Response{ID: req.ID}
 	var result any
+	var after func()
 	var err error
 	switch req.Method {
 	case wire.MethodNewWindow:
@@ -79,12 +85,28 @@ func (s *Server) dispatch(ctx context.Context, req *wire.Request, up *upload) *w
 			break
 		}
 		result, err = s.putImage(ctx, up, p)
+	case wire.MethodInstallBinary:
+		var p wire.InstallBinaryParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		var res *wire.InstallBinaryResult
+		res, after, err = s.installBinary(p)
+		result = res
+	case wire.MethodNotify:
+		var p wire.NotifyParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.notifier.Handle(ctx, p)
 	default:
 		err = fmt.Errorf("unknown method %q", req.Method)
 	}
 	if err != nil {
 		resp.Error = err.Error()
-		return resp
+		return resp, nil
 	}
 	resp.OK = true
 	if result != nil {
@@ -92,11 +114,11 @@ func (s *Server) dispatch(ctx context.Context, req *wire.Request, up *upload) *w
 		if merr != nil {
 			resp.OK = false
 			resp.Error = merr.Error()
-			return resp
+			return resp, nil
 		}
 		resp.Result = raw
 	}
-	return resp
+	return resp, after
 }
 
 func (s *Server) newWindow(ctx context.Context, p wire.NewWindowParams) (*wire.NewWindowResult, error) {

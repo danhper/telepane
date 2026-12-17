@@ -83,6 +83,10 @@ type HelloAck struct {
 	// Scrollback reports that the server sends the pane's history, as the
 	// attach parameters asked.
 	Scrollback bool `cbor:"8,keyasint,omitempty"`
+	// OS and Arch are the server's runtime.GOOS and runtime.GOARCH, so that a
+	// client can pick the right binary for it.
+	OS   string `cbor:"9,keyasint,omitempty"`
+	Arch string `cbor:"10,keyasint,omitempty"`
 }
 
 // Ping is a liveness and round-trip probe. T is opaque to the receiver.
@@ -237,6 +241,12 @@ type Inventory struct {
 	TmuxVersion string `cbor:"5,keyasint,omitempty"`
 	TmuxRunning bool   `cbor:"6,keyasint,omitempty"`
 	Panes       []Pane `cbor:"7,keyasint,omitempty"`
+	// OS and Arch are the host's runtime.GOOS and runtime.GOARCH.
+	OS   string `cbor:"9,keyasint,omitempty"`
+	Arch string `cbor:"10,keyasint,omitempty"`
+	// ActiveAt is the unix time, rounded down to 5 s, at which the user last
+	// used a regular tmux client on this host; zero when none is attached.
+	ActiveAt int64 `cbor:"8,keyasint,omitempty"`
 }
 
 // StateFile is one mirrored file that changed or was removed.
@@ -258,6 +268,22 @@ const (
 	// MethodPutImage uploads a PNG image, in chunks, and puts it on the
 	// host's clipboard. See PutImageParams.
 	MethodPutImage = "put-image"
+	// MethodInstallBinary uploads a new telepane executable in chunks and, with
+	// the last chunk, replaces the daemon's own binary.
+	MethodInstallBinary = "install-binary"
+	// MethodNotify raises a desktop notification, routed to the machine the
+	// user is using when the parameters ask for it.
+	MethodNotify = "notify"
+)
+
+// Limits of MethodInstallBinary.
+const (
+	// MaxInstallSize is the largest binary a daemon accepts.
+	MaxInstallSize = 64 << 20
+	// InstallChunkSize is the chunk size clients use. A daemon accepts chunks
+	// up to MaxInstallChunk.
+	InstallChunkSize = 4 << 20
+	MaxInstallChunk  = 8 << 20
 )
 
 // MaxImage is the largest image MethodPutImage takes.
@@ -335,6 +361,63 @@ type PutImageResult struct {
 	Path string `cbor:"1,keyasint,omitempty"`
 	// Clipboard reports that the image is on the host's clipboard.
 	Clipboard bool `cbor:"2,keyasint,omitempty"`
+}
+
+// InstallBinaryParams are the parameters of MethodInstallBinary, one call per
+// chunk. A call with Offset 0 starts an upload and carries Size and SHA256; the
+// others must continue the upload Upload, at the offset the daemon expects.
+type InstallBinaryParams struct {
+	// Upload identifies the upload; the client picks it.
+	Upload string `cbor:"1,keyasint"`
+	Offset int64  `cbor:"2,keyasint,omitempty"`
+	Data   []byte `cbor:"3,keyasint,omitempty"`
+	// Size is the total size of the binary. First chunk only.
+	Size int64 `cbor:"4,keyasint,omitempty"`
+	// SHA256 is the digest of the whole binary, checked when the last chunk
+	// arrives. First chunk only.
+	SHA256 []byte `cbor:"5,keyasint,omitempty"`
+	// Version names the release being installed, for the daemon's log.
+	Version string `cbor:"6,keyasint,omitempty"`
+}
+
+// InstallBinaryResult is the result of MethodInstallBinary.
+type InstallBinaryResult struct {
+	// Received is how many bytes of the upload the daemon holds.
+	Received int64 `cbor:"1,keyasint"`
+	// Done reports that the binary was verified and installed.
+	Done bool `cbor:"2,keyasint,omitempty"`
+	// Restarting reports that the daemon is about to exit so that its service
+	// manager starts the new binary. When Done and not Restarting, the daemon
+	// has to be restarted by hand.
+	Restarting bool `cbor:"3,keyasint,omitempty"`
+}
+
+// NotifyParams are the parameters of MethodNotify. Host and Pane name the pane
+// the notification is about; the daemon fills Host in when it is empty. With
+// Route the receiving daemon picks the machine that shows the notification;
+// without it the notification is shown on the receiving machine.
+type NotifyParams struct {
+	Title string `cbor:"1,keyasint"`
+	Body  string `cbor:"2,keyasint,omitempty"`
+	Host  string `cbor:"3,keyasint,omitempty"`
+	Pane  string `cbor:"4,keyasint,omitempty"`
+	// Key makes a repeat of the same notification within 30 s a no-op.
+	Key   string `cbor:"5,keyasint,omitempty"`
+	Route bool   `cbor:"6,keyasint,omitempty"`
+}
+
+// Outcomes of MethodNotify, in NotifyResult.Status.
+const (
+	NotifyDelivered  = "delivered"
+	NotifySuppressed = "suppressed"
+	NotifyDuplicate  = "duplicate"
+)
+
+// NotifyResult is the result of MethodNotify. Host is the machine that
+// handled it.
+type NotifyResult struct {
+	Status string `cbor:"1,keyasint"`
+	Host   string `cbor:"2,keyasint,omitempty"`
 }
 
 // WireType implementations.
