@@ -41,6 +41,8 @@ the last frame it sent. A burst of output on the remote cannot delay keystrokes.
 | `internal/tailnet` | Tailscale peer discovery and caller identity. |
 | `internal/fleet` | Publishes this host's pane inventory, subscribes to peers, writes the local cache. |
 | `internal/service` | systemd user unit and launchd agent install. |
+| `internal/install` | Atomic replacement of an executable, platform and checksum checks, release archive extraction. |
+| `internal/release` | Fetches telepane binaries from GitHub releases (gh or API) or builds them from source. |
 | `internal/tmuxtest` | Test helper that starts an isolated tmux server. |
 
 Dependency direction: `wire` and `config` are leaves. `tmuxctl` and `frame` depend
@@ -385,6 +387,29 @@ The tailnet access policy must also let the daemons reach each other on TCP
 port 29808. `telepane doctor` dials every online peer and says whether the
 connection was refused (no daemon), timed out (probably the policy) or the
 handshake was rejected.
+
+## Updates
+
+Machines can run different versions, and an old daemon answers "unknown
+method" to new requests, so there is one command that updates the fleet:
+`telepane update`. Binaries come from GitHub releases of the private repository
+(built by `.github/workflows/release.yml` on a `v*` tag: four archives and a
+`checksums.txt`), through the `gh` CLI or the REST API (`internal/release`), or
+from a local cross-compile with `--from-build`. The checksum is verified before
+anything is installed.
+
+`internal/install` replaces an executable atomically: write a hidden file next
+to it, fsync, keep the old one as `<binary>.old` (a hard link, so there is no
+moment without a binary), rename over it. The local machine does this itself and
+restarts its service through `internal/service`. Other machines are updated
+through their daemons with the chunked `install-binary` request
+(`docs/protocol.md`); the daemon checks the checksum and the platform and, when
+it runs under systemd or launchd, exits with status 1 after replying so that
+`Restart=on-failure` or `KeepAlive` starts the new binary. Each daemon's version
+and platform reach the other daemons in the handshake and the inventory, are
+stored in the host cache, and feed `telepane hosts`, the plan of
+`telepane update` and the version check of `telepane doctor`. A daemon that
+does not report a platform is too old to be updated remotely.
 
 ## Milestones
 

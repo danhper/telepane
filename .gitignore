@@ -6,3 +6,4 @@ coverage.txt
 .DS_Store
 .claude/worktrees/
 .agents/worktrees/
+/dist/
