@@ -9,6 +9,7 @@ import (
 
 	"github.com/danhper/telepane/internal/config"
 	"github.com/danhper/telepane/internal/doctor"
+	"github.com/danhper/telepane/internal/fleet"
 	"github.com/danhper/telepane/internal/notify"
 	"github.com/danhper/telepane/internal/service"
 	"github.com/danhper/telepane/internal/tailnet"
@@ -55,6 +56,7 @@ non-zero if any check failed; warnings do not fail it.`,
 				}
 				checks = append(checks, doctor.Daemon(network, addr, cfg.Listen.Port, nil))
 			}
+			checks = append(checks, doctor.VersionSkew(Version, (&fleet.Cache{Dir: config.RuntimeDir()}).ReadHosts))
 			results := doctor.Run(cmd.Context(), checks)
 			if network != nil {
 				results = append(results, doctor.Peers(doctor.PeersOptions{Network: network, Port: cfg.Listen.Port})(cmd.Context())...)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"reflect"
+	"runtime"
 	"sync"
 	"time"
 
@@ -80,6 +81,7 @@ func NewPublisher(o PublisherOptions) *Publisher {
 		listClients: ListClients,
 		inv: wire.Inventory{
 			Host: o.Host, Seq: 1, Time: time.Now().Unix(), Version: o.Version,
+			OS: runtime.GOOS, Arch: runtime.GOARCH,
 		},
 		files: map[fileKey]*wire.StateFile{},
 		subs:  map[*subscriber]struct{}{},

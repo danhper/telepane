@@ -12,9 +12,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -60,6 +62,8 @@ type Options struct {
 	// ask. Default: the short OS host name.
 	Host    string
 	Version string
+	// Install adjusts install-binary; tests replace its parts.
+	Install InstallOptions
 	// Sender shows notifications. Default: the platform's notifier, or the
 	// configured notify.command.
 	Sender notify.Sender
@@ -90,6 +94,14 @@ type Server struct {
 
 	lim limiter
 
+	instMu sync.Mutex
+	up     *upload
+	// stop ends Run; it is set while Run is running. restarting records that
+	// it was asked to by install-binary. stopped is closed when Run ends.
+	stop       context.CancelFunc
+	restarting atomic.Bool
+	stopped    chan struct{}
+
 	connMu  sync.Mutex
 	conns   map[net.Conn]struct{}
 	closing bool
@@ -116,12 +128,14 @@ func New(o Options) (*Server, error) {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Server{
-		o:     o,
-		log:   log,
-		owner: fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano()),
-		ready: make(chan struct{}),
-		cache: &fleet.Cache{Dir: o.RuntimeDir},
-		conns: map[net.Conn]struct{}{},
+		o:       o,
+		log:     log,
+		owner:   fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano()),
+		ready:   make(chan struct{}),
+		cache:   &fleet.Cache{Dir: o.RuntimeDir},
+		conns:   map[net.Conn]struct{}{},
+		stop:    func() {},
+		stopped: make(chan struct{}),
 	}, nil
 }
 
@@ -157,8 +171,22 @@ func ShortHostname() string {
 	return strings.ToLower(h)
 }
 
-// Run serves until ctx ends or a fatal error occurs.
+// Run serves until ctx ends or a fatal error occurs. It returns ErrRestart
+// when a new binary was installed over this one with install-binary.
 func (s *Server) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.stop = cancel
+	defer close(s.stopped)
+	defer s.dropUpload()
+	err := s.run(ctx)
+	if err == nil && s.restarting.Load() {
+		return ErrRestart
+	}
+	return err
+}
+
+func (s *Server) run(ctx context.Context) error {
 	v, err := s.o.Target.Version(ctx)
 	switch {
 	case errors.Is(err, tmuxctl.ErrNoTmux):
@@ -395,7 +423,7 @@ func (s *Server) waitHandlers() {
 
 // ack returns the HelloAck fields every reply carries.
 func (s *Server) ack() *wire.HelloAck {
-	return &wire.HelloAck{Host: s.host, Version: s.o.Version, TmuxVersion: s.tmuxV}
+	return &wire.HelloAck{Host: s.host, Version: s.o.Version, TmuxVersion: s.tmuxV, OS: runtime.GOOS, Arch: runtime.GOARCH}
 }
 
 func (s *Server) handle(ctx context.Context, nc net.Conn) {

@@ -49,6 +49,42 @@ check: fmt-check vet test build
 run *args:
     go run ./cmd/telepane {{args}}
 
+# Build the release archives into dist/, as the release workflow does (no upload)
+release-snapshot:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version="{{version}}"
+    rm -rf dist
+    mkdir -p dist
+    for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+        os=${target%/*}
+        arch=${target#*/}
+        stage="$(mktemp -d)"
+        CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
+            -ldflags "-s -w -X github.com/danhper/telepane/internal/cli.Version=${version}" \
+            -o "$stage/telepane" ./cmd/telepane
+        for f in README.md LICENSE; do
+            if [ -f "$f" ]; then cp "$f" "$stage/"; fi
+        done
+        tar -C "$stage" -czf "dist/telepane_${version}_${os}_${arch}.tar.gz" .
+        rm -rf "$stage"
+    done
+    cd dist
+    if command -v sha256sum >/dev/null; then sha256sum telepane_*.tar.gz > checksums.txt; else shasum -a 256 telepane_*.tar.gz > checksums.txt; fi
+    cat checksums.txt
+
+# Tag VERSION and push the tag, which publishes a release; only the maintainer runs this
+release VERSION:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{VERSION}}" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "version must look like v1.2.3" >&2; exit 1 ;; esac
+    test -z "$(git status --porcelain)" || { echo "the working tree is not clean" >&2; exit 1; }
+    test "$(git rev-parse --abbrev-ref HEAD)" = main || { echo "not on main" >&2; exit 1; }
+    git fetch origin main --tags
+    test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || { echo "main differs from origin/main" >&2; exit 1; }
+    git tag -a "{{VERSION}}" -m "{{VERSION}}"
+    git push origin "{{VERSION}}"
+
 # Remove build artifacts
 clean:
-    rm -rf bin/
+    rm -rf bin/ dist/

@@ -24,7 +24,7 @@ never compressed.
 ## Handshake
 
     client -> server   Hello{proto, kind, host, version, compress, attach?}
-    server -> client   HelloAck{proto, host, version, tmux_version, ok, error, compress}
+    server -> client   HelloAck{proto, host, version, tmux_version, ok, error, compress, os, arch}
 
 `kind` is `attach`, `fleet` or `rpc`. `attach` carries the pane, the viewer's
 size, `read_only` and `scrollback`, the most history rows the viewer keeps (zero
@@ -32,7 +32,9 @@ for none). If `ok` is false the server closes after the ack. The ack's
 `scrollback` says whether the server sends history; a server from before
 scrollback existed leaves it out, and the viewer then behaves as if it had asked
 for none. If the ack has `compress: true`, everything the server sends after the
-ack is in the zstd stream. A server refuses a `proto` it does not speak.
+ack is in the zstd stream. `os` and `arch` are the server's `runtime.GOOS` and `runtime.GOARCH` (HelloAck
+keys 9 and 10; `Inventory` carries them as keys 9 and 10 too), left out by a
+daemon from before they existed. A server refuses a `proto` it does not speak.
 
 ## Attach session
 
@@ -182,6 +184,44 @@ a peer exceeds one of these. The valid files are not affected.
 | `new-window` | `NewWindowParams{dir, name, command, session, env}` | `NewWindowResult{pane, window, session}` |
 | `kill-pane` | `PaneRef{pane}` | none |
 | `capture-pane` | `CapturePaneParams{pane, lines}` | `CapturePaneResult{rows}` (visible text, trailing blank rows dropped, last `lines` rows when `lines` > 0) |
+| `install-binary` | `InstallBinaryParams{upload, offset, data, size, sha256, version}` | `InstallBinaryResult{received, done, restarting}` |
+
+### install-binary
+
+Replaces the daemon's own executable, chunk by chunk. A binary is about 10 MB
+(a release build, stripped), so it is split into chunks of 4 MiB
+(`wire.InstallChunkSize`; the daemon accepts up to 8 MiB) rather than raising
+the 16 MiB message limit. Each chunk is its own RPC call:
+
+- The first call has `offset` 0 and carries `size` (at most 64 MiB), the
+  `sha256` of the whole binary and the `version` being installed. The client
+  chooses `upload`, an id of at most 64 bytes, and uses it for every chunk.
+- Each next call has `offset` equal to what the daemon already holds
+  (`received` in the last result). Any other offset, more data than `size`, or
+  a different `upload` ends the upload and deletes what was received.
+- The daemon keeps one upload at a time. A call that would start another gets
+  an error. An upload that is silent for a minute is dropped.
+- The data is written to a hidden file next to the daemon's executable, so that
+  the final rename is atomic. The call that completes `size` bytes checks the
+  sha256 and that the ELF or Mach-O header is for the daemon's own
+  `os`/`arch`. If either fails nothing is installed and the error says why.
+- Otherwise the previous binary is kept as `<binary>.old`, the new one is
+  renamed over the executable (symlinks are resolved first), and the result has
+  `done: true`.
+- When the daemon runs under systemd (`INVOCATION_ID` is set) or launchd
+  (`XPC_SERVICE_NAME` is the agent's label), the result has `restarting: true`:
+  after the reply is written the daemon shuts down cleanly (pinned windows are
+  restored) and exits with status 1, which `Restart=on-failure` and
+  `KeepAlive` turn into a start of the new binary. Otherwise `restarting` is
+  false and the user has to restart the daemon.
+
+A daemon that does not know the method answers `unknown method "install-binary"`.
+Callers reach the method only through the identity check that guards every
+connection (same Tailscale user, or `peers.allow_users`), and such callers can
+already start arbitrary commands with `new-window`, so it grants no privilege
+that they lack. The size cap and the single upload bound the cost of a
+misbehaving caller.
+
 | `notify` | `NotifyParams{title, body, host, pane, key, route}` | `NotifyResult{status, host}` |
 
 `notify` shows a desktop notification. `host` and `pane` name the pane it is
