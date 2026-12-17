@@ -82,6 +82,9 @@ type Control struct {
 	closed  bool
 	outputs map[string]chan struct{}
 	heights map[string]int
+	// sinks scan the output of the panes Signals was called for. Only the
+	// reader uses a sink once it is in the map.
+	sinks map[string]*paneSink
 
 	events  chan Event
 	done    chan struct{}
@@ -114,6 +117,7 @@ func Attach(ctx context.Context, t Target, session string) (*Control, error) {
 		writerDone: make(chan struct{}),
 		outputs:    make(map[string]chan struct{}),
 		heights:    make(map[string]int),
+		sinks:      make(map[string]*paneSink),
 		events:     make(chan Event, eventBuffer),
 		done:       make(chan struct{}),
 		stderr:     &limitedBuffer{max: 4096},
@@ -195,7 +199,15 @@ func (c *Control) readLoop(r io.Reader) {
 		if inBlock {
 			limit = maxBlockLine
 		}
-		line, err := readLine(br, limit)
+		chunk, err := br.ReadSlice('\n')
+		// Notifications never come inside a reply block.
+		if !inBlock && bytes.HasPrefix(chunk, outputPrefix) {
+			if c.output(br, chunk, err) != nil {
+				return
+			}
+			continue
+		}
+		line, err := finishLine(br, chunk, err, limit)
 		if err != nil {
 			return
 		}
@@ -221,12 +233,13 @@ func (c *Control) readLoop(r io.Reader) {
 	}
 }
 
-// readLine reads one line without its newline, keeping at most limit bytes and
-// discarding the rest so an overlong line cannot desynchronise the reader.
-func readLine(br *bufio.Reader, limit int) (string, error) {
+// finishLine reads the rest of the line whose first chunk and its error
+// ReadSlice returned, and returns it without its newline. It keeps at most
+// limit bytes and discards the rest so an overlong line cannot desynchronise
+// the reader.
+func finishLine(br *bufio.Reader, chunk []byte, err error, limit int) (string, error) {
 	var buf []byte
 	for {
-		chunk, err := br.ReadSlice('\n')
 		if len(buf) < limit {
 			room := limit - len(buf)
 			if len(chunk) > room {
@@ -242,6 +255,47 @@ func readLine(br *bufio.Reader, limit int) (string, error) {
 		default:
 			return "", err
 		}
+		chunk, err = br.ReadSlice('\n')
+	}
+}
+
+var outputPrefix = []byte("%output ")
+
+// output handles a %output line, of which ReadSlice returned the first chunk
+// and its error. It wakes the pane's Output channel and, when Signals was
+// called for the pane, streams the line's payload through the pane's scanner
+// as it is read, so that a long line is never held whole. It returns an
+// error only when reading failed.
+func (c *Control) output(br *bufio.Reader, chunk []byte, err error) error {
+	rest := chunk[len(outputPrefix):]
+	i := bytes.IndexByte(rest, ' ')
+	if i < 0 {
+		i = len(bytes.TrimSuffix(rest, []byte("\n")))
+	}
+	pane := rest[:i]
+	payload := rest[min(i+1, len(rest)):]
+	c.mu.Lock()
+	ch := c.outputs[string(pane)]
+	sink := c.sinks[string(pane)]
+	c.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	now := time.Now()
+	for {
+		if sink != nil {
+			sink.feed(bytes.TrimSuffix(payload, []byte("\n")), now)
+		}
+		switch {
+		case err == nil:
+			return nil
+		case !errors.Is(err, bufio.ErrBufferFull):
+			return err
+		}
+		payload, err = br.ReadSlice('\n')
 	}
 }
 
@@ -288,7 +342,7 @@ func (c *Control) notify(line string) {
 		return
 	}
 	name, rest, _ := strings.Cut(line[1:], " ")
-	if name == "output" || name == "extended-output" {
+	if name == "extended-output" {
 		pane, _, _ := strings.Cut(rest, " ")
 		c.mu.Lock()
 		ch := c.outputs[pane]
@@ -415,6 +469,48 @@ func (c *Control) Output(pane string) <-chan struct{} {
 		c.outputs[pane] = ch
 	}
 	return ch
+}
+
+// Signals returns a channel that delivers the bells and OSC 52 clipboard
+// writes of the program in pane, found in the raw output tmux reports for it
+// (see scanner). Calling it again for the same pane returns the same channel.
+// The channel is small and a signal that does not fit is dropped: the reader
+// never waits for the consumer.
+func (c *Control) Signals(pane string) <-chan Signal {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, ok := c.sinks[pane]
+	if !ok {
+		s = newPaneSink()
+		c.sinks[pane] = s
+	}
+	return s.ch
+}
+
+// signalBuffer is how many signals of a pane wait for the consumer. Each may
+// hold up to MaxClipboard bytes.
+const signalBuffer = 4
+
+// paneSink turns a pane's escaped %output payloads into signals.
+type paneSink struct {
+	unesc *unescaper
+	scan  scanner
+	ch    chan Signal
+}
+
+func newPaneSink() *paneSink {
+	s := &paneSink{unesc: newUnescaper(), ch: make(chan Signal, signalBuffer)}
+	s.scan.emit = func(sig Signal) {
+		select {
+		case s.ch <- sig:
+		default:
+		}
+	}
+	return s
+}
+
+func (s *paneSink) feed(escaped []byte, now time.Time) {
+	s.scan.feed(s.unesc.decode(escaped), now)
 }
 
 // Events delivers every notification other than output. It is buffered; when
