@@ -22,7 +22,7 @@ import (
 	"github.com/danhper/telepane/internal/tmuxtest"
 )
 
-var telepaneBin, agentBin string
+var telepaneBin, agentBin, claudeBin string
 
 func TestMain(m *testing.M) { os.Exit(run(m)) }
 
@@ -35,7 +35,16 @@ func run(m *testing.M) int {
 	defer os.RemoveAll(dir)
 	telepaneBin = filepath.Join(dir, "telepane")
 	agentBin = filepath.Join(dir, "fakeagent")
-	for out, pkg := range map[string]string{telepaneBin: "../../cmd/telepane", agentBin: "./fakeagent"} {
+	// fakeclaude must be called claude: telepane recognises Claude Code by
+	// the name of the program.
+	if err := os.Mkdir(filepath.Join(dir, "fakeclaude"), 0o755); err != nil {
+		fmt.Fprintln(os.Stderr, "e2e:", err)
+		return 1
+	}
+	claudeBin = filepath.Join(dir, "fakeclaude", "claude")
+	for out, pkg := range map[string]string{
+		telepaneBin: "../../cmd/telepane", agentBin: "./fakeagent", claudeBin: "./fakeclaude",
+	} {
 		cmd := exec.Command("go", "build", "-o", out, pkg)
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if b, err := cmd.CombinedOutput(); err != nil {

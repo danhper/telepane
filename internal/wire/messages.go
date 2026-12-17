@@ -274,6 +274,42 @@ const (
 	// MethodNotify raises a desktop notification, routed to the machine the
 	// user is using when the parameters ask for it.
 	MethodNotify = "notify"
+	// The teleport methods move what runs in a pane to another machine. See
+	// "Teleport" in docs/protocol.md.
+	MethodTeleportInspect = "teleport-inspect"
+	MethodTeleportPrepare = "teleport-prepare"
+	MethodTeleportExport  = "teleport-export"
+	MethodTeleportRead    = "teleport-read"
+	MethodTeleportWrite   = "teleport-write"
+	MethodTeleportImport  = "teleport-import"
+	MethodTeleportFinish  = "teleport-finish"
+)
+
+// Kinds of program a teleport can move, in TeleportInspectResult.Kind.
+const (
+	TeleportKindShell  = "shell"
+	TeleportKindClaude = "claude"
+)
+
+// The parts of a teleport that travel as files, in TeleportBlob.Name.
+const (
+	// TeleportBundle is a git bundle with the snapshot of the work tree.
+	TeleportBundle = "bundle"
+	// TeleportHistory is the pane's scrollback, ready to be written to a
+	// terminal.
+	TeleportHistory = "history"
+	// TeleportTranscript is the agent's conversation file.
+	TeleportTranscript = "transcript"
+)
+
+// Limits of the teleport methods.
+const (
+	// TeleportChunk is the most blob bytes one request or response carries.
+	TeleportChunk = 4 << 20
+	// MaxTeleportBlob is the largest blob a daemon takes or offers.
+	MaxTeleportBlob = 512 << 20
+	// MaxTeleportHave is the most commit ids a prepare result lists.
+	MaxTeleportHave = 4096
 )
 
 // Limits of MethodInstallBinary.
@@ -460,4 +496,176 @@ func Marshal(v any) (cbor.RawMessage, error) {
 // Unmarshal decodes CBOR produced by Marshal.
 func Unmarshal(data []byte, v any) error {
 	return cbor.Unmarshal(data, v)
+}
+
+// TeleportGit describes the git work tree a pane works in.
+type TeleportGit struct {
+	// Root is the top of the work tree on the source machine.
+	Root string `cbor:"1,keyasint"`
+	// Subdir is the pane's directory relative to Root, with forward slashes,
+	// empty when the pane is at the root.
+	Subdir string `cbor:"2,keyasint,omitempty"`
+	// Branch is the branch HEAD is on, empty when it is detached.
+	Branch string `cbor:"3,keyasint,omitempty"`
+	// Head is the commit HEAD names.
+	Head string `cbor:"4,keyasint"`
+	// Snapshot is the commit that holds the work tree as it was exported:
+	// Head itself when nothing was changed, else a child of Head. Export only.
+	Snapshot string `cbor:"5,keyasint,omitempty"`
+}
+
+// TeleportClaude describes a Claude Code session.
+type TeleportClaude struct {
+	// Session is the session id, the argument of `claude --resume`.
+	Session string `cbor:"1,keyasint"`
+	// ConfigDir is the source's Claude Code configuration directory, and
+	// ConfigSet whether CLAUDE_CONFIG_DIR named it rather than the default.
+	ConfigDir string `cbor:"2,keyasint,omitempty"`
+	ConfigSet bool   `cbor:"3,keyasint,omitempty"`
+	// Busy reports that the agent was working when it was inspected.
+	Busy bool `cbor:"4,keyasint,omitempty"`
+}
+
+// TeleportInspectParams are the parameters of MethodTeleportInspect, and with
+// Have set also of MethodTeleportExport.
+type TeleportInspectParams struct {
+	Pane string `cbor:"1,keyasint"`
+	// IgnorePID is the process of the command that asks, when that command
+	// was typed in the pane itself: the pane then counts as showing what
+	// started it.
+	IgnorePID int `cbor:"2,keyasint,omitempty"`
+	// Force moves a pane whose agent is busy, or that has other programs
+	// running in it, which are lost.
+	Force bool `cbor:"3,keyasint,omitempty"`
+	// Have lists commits the target has, so that the bundle leaves out what
+	// they reach. Export only.
+	Have []string `cbor:"4,keyasint,omitempty"`
+	// NoHistory leaves the scrollback behind. Export only.
+	NoHistory bool `cbor:"5,keyasint,omitempty"`
+}
+
+// TeleportInspectResult says what a pane runs and where. It is the result of
+// MethodTeleportInspect.
+type TeleportInspectResult struct {
+	// Kind is TeleportKindShell or TeleportKindClaude.
+	Kind string `cbor:"1,keyasint"`
+	// Dir is the pane's working directory and Home the user's home, both on
+	// the source machine.
+	Dir  string `cbor:"2,keyasint"`
+	Home string `cbor:"3,keyasint,omitempty"`
+	// Git is nil when Dir is not in a git work tree.
+	Git    *TeleportGit    `cbor:"4,keyasint,omitempty"`
+	Claude *TeleportClaude `cbor:"5,keyasint,omitempty"`
+	// RootShell reports that the pane's first process is a shell, so that an
+	// agent in it was started from a prompt.
+	RootShell bool `cbor:"6,keyasint,omitempty"`
+}
+
+// TeleportBlob names one file of an export and its size.
+type TeleportBlob struct {
+	Name string `cbor:"1,keyasint"`
+	Size int64  `cbor:"2,keyasint"`
+}
+
+// TeleportExportResult is the result of MethodTeleportExport: what
+// MethodTeleportInspect says, as it was when the export was made, and the
+// files to fetch with MethodTeleportRead.
+type TeleportExportResult struct {
+	// ID names the export on the source and the import on the target.
+	ID      string                `cbor:"1,keyasint"`
+	Inspect TeleportInspectResult `cbor:"2,keyasint"`
+	Blobs   []TeleportBlob        `cbor:"3,keyasint,omitempty"`
+}
+
+// TeleportPrepareParams are the parameters of MethodTeleportPrepare, sent to
+// the target before anything is exported.
+type TeleportPrepareParams struct {
+	Inspect TeleportInspectResult `cbor:"1,keyasint"`
+	// Dir, when set, is the directory on the target that stands for
+	// Inspect.Dir. Otherwise the target uses the same path, with the source's
+	// home replaced by its own.
+	Dir string `cbor:"2,keyasint,omitempty"`
+}
+
+// TeleportPrepareResult is the result of MethodTeleportPrepare.
+type TeleportPrepareResult struct {
+	// Dir is the directory the new pane will start in.
+	Dir string `cbor:"1,keyasint"`
+	// Have lists commits of the target's repository, at most MaxTeleportHave.
+	Have []string `cbor:"2,keyasint,omitempty"`
+}
+
+// TeleportReadParams are the parameters of MethodTeleportRead.
+type TeleportReadParams struct {
+	ID     string `cbor:"1,keyasint"`
+	Name   string `cbor:"2,keyasint"`
+	Offset int64  `cbor:"3,keyasint,omitempty"`
+}
+
+// TeleportReadResult is the result of MethodTeleportRead: at most
+// TeleportChunk bytes from Offset. EOF reports that they reach the end.
+type TeleportReadResult struct {
+	Data []byte `cbor:"1,keyasint,omitempty"`
+	EOF  bool   `cbor:"2,keyasint,omitempty"`
+}
+
+// TeleportWriteParams are the parameters of MethodTeleportWrite. Offset must
+// be the number of bytes the target already holds of the blob; offset 0
+// starts it over.
+type TeleportWriteParams struct {
+	ID     string `cbor:"1,keyasint"`
+	Name   string `cbor:"2,keyasint"`
+	Offset int64  `cbor:"3,keyasint,omitempty"`
+	Data   []byte `cbor:"4,keyasint,omitempty"`
+}
+
+// TeleportWriteResult is the result of MethodTeleportWrite.
+type TeleportWriteResult struct {
+	Received int64 `cbor:"1,keyasint"`
+}
+
+// TeleportImportParams are the parameters of MethodTeleportImport: the export
+// to recreate from the blobs written under the same ID.
+type TeleportImportParams struct {
+	Export TeleportExportResult `cbor:"1,keyasint"`
+	// Dir is as in TeleportPrepareParams.
+	Dir string `cbor:"2,keyasint,omitempty"`
+	// Session is the tmux session for the new window, as for new-window.
+	Session string `cbor:"3,keyasint,omitempty"`
+	// Force replaces an agent session that has diverged on the target.
+	Force bool `cbor:"4,keyasint,omitempty"`
+}
+
+// TeleportFinishParams are the parameters of MethodTeleportFinish, which ends
+// a teleport on either side: the daemon drops what it kept under ID. On the
+// source, Pane is then killed, or with Viewer becomes a viewer of the pane
+// that replaced it.
+type TeleportFinishParams struct {
+	ID   string `cbor:"1,keyasint"`
+	Pane string `cbor:"2,keyasint,omitempty"`
+	// Viewer is the target for `telepane attach`, HOST:PANE or PANE, and
+	// ViewerAddr the daemon address to pass with it, if any.
+	Viewer     string `cbor:"3,keyasint,omitempty"`
+	ViewerAddr string `cbor:"4,keyasint,omitempty"`
+	// IgnorePID is as in TeleportInspectParams. Before it touches Pane the
+	// daemon checks that the pane still runs what was exported, and refuses
+	// otherwise; Force skips that check.
+	IgnorePID int  `cbor:"5,keyasint,omitempty"`
+	Force     bool `cbor:"6,keyasint,omitempty"`
+}
+
+// TeleportImportResult is the result of MethodTeleportImport.
+type TeleportImportResult struct {
+	Pane    string `cbor:"1,keyasint"`
+	Window  string `cbor:"2,keyasint,omitempty"`
+	Session string `cbor:"3,keyasint,omitempty"`
+	// Started reports that the program runs in the new pane. It is false
+	// when an agent did not appear there in time; its conversation is on
+	// the target all the same.
+	Started bool `cbor:"4,keyasint,omitempty"`
+	// Resume is the command that continues the agent's conversation, for
+	// the user to run when Started is false.
+	Resume string `cbor:"5,keyasint,omitempty"`
+	// Backup is where the target kept a conversation that Force replaced.
+	Backup string `cbor:"6,keyasint,omitempty"`
 }

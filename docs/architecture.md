@@ -45,13 +45,19 @@ the last frame it sent. A burst of output on the remote cannot delay keystrokes.
 | `internal/service` | systemd user unit and launchd agent install. |
 | `internal/install` | Atomic replacement of an executable, platform and checksum checks, release archive extraction. |
 | `internal/release` | Fetches telepane binaries from GitHub releases (gh or API) or builds them from source. |
+| `internal/teleport/gitsync` | Moves the uncommitted state of a git work tree: snapshot, bundle, apply. Shells out to `git`. |
+| `internal/teleport/program` | Finds what runs in the foreground of a pane, and finds, compares and installs Claude Code transcripts. |
+| `internal/teleport/history` | Captures a pane's scrollback as self-contained lines, and replays it into a terminal. |
 | `internal/tmuxtest` | Test helper that starts an isolated tmux server. |
 
 Dependency direction: `wire` and `config` are leaves. `tmuxctl` and `frame` depend
 on `wire`. `server` depends on `tmuxctl`, `frame`, `wire`. `viewer` depends on
 `frame`, `wire`. `clipboard` depends on `tmuxctl`; only `cli` uses it, and hands
 it to `viewer` and `server` behind their own interfaces, so their tests never
-touch a real clipboard. Nothing depends on `cli` except `cmd/telepane`.
+touch a real clipboard. `gitsync` and `program` depend on nothing of ours; `history` depends on
+`tmuxctl`. `server` uses the three for the teleport methods, and `cli` uses
+`history` for the first process of a teleported pane. Nothing depends on `cli`
+except `cmd/telepane`.
 
 ## Attach, end to end
 
@@ -511,6 +517,373 @@ notification to the local daemon, which shows it on the machine you used last.
   on the inventory every host already sends. The decision is made by the first
   daemon rather than by the sender, so that hooks stay a single command that
   works with only the local daemon running, and falls back to showing it there.
+
+## Teleport
+
+`telepane teleport` moves what runs in a pane to another machine. The wire
+protocol is in `protocol.md`; this is the design and the reasons for it.
+
+**Recreate, do not migrate.** A running process cannot be moved between
+machines: its memory, open files, sockets and terminal stay behind. What can be
+moved is what a program keeps outside itself. A shell at its prompt is its
+directory and what the screen showed. Claude Code is its conversation, which
+it writes to a file, and the files it works on. So teleport starts the program
+again on the target from those, and then closes the old pane or turns it into a
+viewer.
+
+**Who does what.** The client (`internal/cli/teleport.go`) is the only party
+that talks to both daemons; the daemons never connect to each other, so the
+client is the one that carries every byte. It asks the source and the target whether they can do it, and only then asks
+for files and changes anything. Every step that can fail for a reason the user
+can fix (a program that cannot be moved, a missing clone, a dirty tree, a busy
+agent) is in `inspect` or `prepare`, which change nothing.
+
+### What runs in the pane
+
+`program.List` runs `ps -o pid=,ppid=,pgid=,tpgid=,args= -t <tty>` for the
+pane's tty (`#{pane_tty}`). Only options that the Linux and the BSD `ps` both
+accept are used, so one invocation works on both.
+
+`program.Detect` takes the terminal's foreground process group (`tpgid`, read
+from the pane's first process) and its leader as the program. If the leader
+has exited, the oldest process left in the group stands in. Only the foreground
+decides the kind: a shell with a command running is that command, which is
+refused. A command line
+is a shell when its first word is `sh`, `bash`, `zsh`, `fish`, `dash`, `ksh`,
+`mksh`, `tcsh`, `csh`, `nu`, `elvish` or `xonsh` (a leading `-` of a login
+shell is dropped), and Claude Code when it is `claude` or `node` or `bun` with
+`claude` or a path with `/@anthropic-ai/claude-code/` as the script.
+
+**The ignore-pid rule.** `telepane teleport` is typed in the pane it moves, so
+at the time of the request the foreground is `telepane` itself. The client sends
+its own pid as `ignore_pid`. When that process is called `telepane` and it, or
+one of its ancestors, is in the foreground group, or one of its ancestors is
+`claude`, its parent is the program. (An agent runs its tools in a process
+group of their own, so the group condition is waived for them.) When a `claude`
+is among the ancestors, the nearest one is the program instead of the parent:
+a `telepane teleport` run from the shell tool of an agent names the agent and
+not the shell that the tool started. Any other `telepane` in the foreground is
+refused as an unsupported program.
+
+**Other programs.** `Detect` also reports `Others`: the base names (sorted,
+without duplicates) of every other process on the pane's terminal. They are
+background and suspended jobs, and they would die with the pane without being
+moved, so `inspect` refuses unless `--force`, and says what they are. Not
+counted are the program itself and its ancestors (the shell that started an
+agent, the pane's first process); the descendants of an agent, since it keeps
+its own helpers and tools; and, when the command was typed in the pane, its
+process group and its descendants, since that is the command that is moving
+the pane.
+
+`RootShell` records that the pane's first process (`#{pane_pid}`) is a shell.
+It means that an agent in the pane was started from a prompt (see below).
+
+### Claude Code sessions
+
+Claude Code keeps `<config>/sessions/<pid>.json` for each running process, with
+`sessionId`, `cwd` and `status`, and its conversation in
+`<config>/projects/<slug>/<sessionId>.jsonl`. `program.FindClaudeSession` reads
+the first to find the second.
+
+- `<config>` is `CLAUDE_CONFIG_DIR` in the process's environment, else
+  `~/.claude`. The environment is read from `/proc/<pid>/environ`, which only
+  Linux allows. Where it cannot be read (macOS) the daemon's own
+  `CLAUDE_CONFIG_DIR` is used, which is right only when the daemon was
+  started with the variable the agent has. A relative directory is refused.
+- `<slug>` is the `cwd` with every character outside `A-Za-z0-9` replaced by
+  `-`, per UTF-16 code unit because Claude Code is JavaScript: a character
+  outside the BMP becomes two dashes. The transcript is looked up there
+  first. If it is not there (the `cwd` is unknown, or changed since the
+  transcript was created), every project directory is searched, and the file
+  is used only when exactly one has that name.
+- `status` of `busy` means the agent is working on a turn. The export is refused
+  then unless `--force`, because the turn in progress would be lost. The same
+  check runs again before the old pane is closed (see Failure). Without the
+  sessions file the agent is taken to be idle.
+- With no usable sessions file the id is taken from `--resume`, `-r` or
+  `--session-id` in the command line. Otherwise the pane is refused.
+- The session may have no transcript yet (nothing was said). It is then
+  started again without `--resume`, as a new conversation.
+
+The pane's directory for an agent is the `cwd` of the session and not
+`#{pane_current_path}`: the transcript is named by the directory the session
+started in.
+
+**Installing.** The transcript goes to `<config>/projects/<slug of the target
+directory>/<id>.jsonl`, written to a temporary file next to it and renamed, mode
+0600. A file that is already there is compared byte by byte: identical, it is
+left alone; a prefix of the incoming one (the session went away and came back
+with more turns), it is replaced; anything else has diverged, and the import
+refuses unless `--replace-session`. Refusing is the default because replacing
+it would destroy a conversation that exists only on the target. With the flag
+the file that was there is not destroyed: it is hard-linked (or renamed) to
+`<id>.jsonl.<UTC timestamp>.bak` before the new one is renamed over it, so the
+name is never missing. Claude Code does not list `.bak` files. The import
+result's `backup` names it and the client prints it. The `cwd` fields inside
+the transcript are not rewritten when the directory differs: resuming it from a
+different directory continued the conversation (checked with Claude Code
+2.1.345, `claude -p --resume <id>` in the new directory).
+
+The configuration directory on the target is the source's mapped to the
+target's home when the source had `CLAUDE_CONFIG_DIR` set (and it must exist).
+When the source used the default, it is the target daemon's own
+`CLAUDE_CONFIG_DIR` if that is set to an absolute path, since the daemon is
+what a new pane inherits from, else `~/.claude`. Whenever the directory is not
+the default one, the new pane is started with the variable set.
+
+### The work tree
+
+`gitsync` makes the target's work tree look like the source's without
+touching the source's.
+
+**Snapshot.** On the source, without changing its index, work tree, HEAD or
+branches: copy the index to a temporary file (or `read-tree HEAD` when there is
+none) and use it as `GIT_INDEX_FILE`, so that the staging below leaves the
+user's staging area alone; `add -A` puts every changed, deleted and untracked
+file, ignored ones left out, into that private index; `write-tree` gives the
+tree. When the tree is HEAD's, the snapshot is HEAD. Otherwise `commit-tree`
+makes a commit with HEAD as its only parent, by the author `telepane`. It is
+kept alive by the hidden ref `refs/telepane/teleport/<id>` only while the
+bundle is made, and the ref is deleted as soon as the bundle is written, or
+has failed. After that the snapshot lives in the bundle alone, so the
+source's repository does not keep uncommitted work for good, and nothing has
+to be cleaned up if the client never comes back. `Snapshot` is given the HEAD
+that `inspect` saw and fails if HEAD is another commit by then, since the
+snapshot's parent and the `head` that travels must be the same commit.
+
+**Bundle.** The target lists the tips of its repository: HEAD, `refs/heads/*`
+and `refs/remotes/*` (`have`). The source makes a git bundle of the snapshot
+ref with `^<commit>` for each of those it knows, so the bundle holds only what
+the target does not. When that is nothing, no bundle is made. The ids go to git
+on standard input, since there can be thousands.
+
+**Apply.** `ApplyTo` runs on the target in two phases.
+
+The first phase refuses with nothing changed, except objects that the bundle
+added to the repository (unreferenced, and the private ref is deleted):
+
+1. The ids are well formed, the branch name is a plain branch name (not an
+   option, not `@{-1}`), the directory is the top level of a work tree, no
+   operation (merge, rebase, ...) is in progress, and the work tree is clean.
+2. It is not a sparse checkout, by config or by skip-worktree entries:
+   `read-tree` would skip the paths outside the sparse set, and the result
+   would differ without a word.
+3. The bundle is fetched into the private ref. HEAD and the snapshot are
+   commits that exist, and the snapshot is HEAD or a direct child of it.
+4. The target's HEAD and the pane's commit have history in common
+   (`merge-base`). Otherwise the two are not the same repository.
+5. A detached HEAD on the target, unless it already is the pane's commit, is
+   held by a branch, a remote branch or a tag (`for-each-ref --contains`).
+   Checking out the pane's commit would leave it unreferenced.
+6. If the branch exists on the target, its tip must be the pane's commit or
+   an ancestor of it: the target never moves a branch to a place that loses
+   commits. A branch that is ahead or has diverged is refused.
+7. The collision check.
+
+The second phase changes the work tree: `checkout -B <branch> <head>` (`-b
+--no-track` when the branch does not exist, `--detach` when the source was
+detached, nothing when it is already there) with `--no-overwrite-ignore`; then
+`read-tree -m -u <head> <snapshot>`, which makes the work tree and the index
+the snapshot's, deleting what the snapshot deleted; and `reset -q`, which sets
+the index back to HEAD, so that the changes are unstaged as they are when a
+user has just edited the files, and what was new is untracked. All three run
+with `core.hooksPath=/dev/null`: a `post-checkout` hook could change the tree
+between the steps, and the result is then checked against the snapshot.
+
+**Verification.** Git does not report everything that makes a work tree differ
+from a tree. Clean and smudge filters and LFS, line-ending settings
+(`core.autocrlf`, attributes), a case-insensitive file system (two paths that
+differ in case) and submodules can all leave files that are not the
+snapshot's. So the target stages its work tree into a private index, as the
+source did, and compares the tree it gets with the snapshot's. When they
+differ the error lists up to ten differing paths and these causes.
+
+**Partial failure.** A failure in the second phase (a checkout that git
+refuses, `read-tree` failing, a failed verification) returns a `PartialError`.
+The work tree may then be on the new branch or have some of the changes, and
+the private ref is kept: `refs/telepane/teleport/<id>` on the target is the
+only copy of what the pane had in its work tree. The message names the ref, so
+that the user can look at it with `git status` and `git diff <ref>`. Nothing
+removes it later. A failure in the first phase deletes the ref.
+
+**Collision check.** The work tree is clean, so a file that exists where the
+apply will create one is ignored by git, and git would overwrite it without a
+word (a file that the target's ignore rules cover, for instance;
+`checkout` gets `--no-overwrite-ignore` as a second guard). A clean `status` does not show ignored files, so git alone cannot be relied
+on to refuse. So the check lists the files added between the target's HEAD and
+the source's HEAD, and between the source's HEAD and the snapshot
+(`diff-tree --diff-filter=A`), and refuses if any exists on disk. For each it
+walks every leading component of the path: an ignored file or a symlink where
+the snapshot needs a directory is a collision as well. A file that the
+target's HEAD tracks and that becomes a directory is not, since the change
+removes it.
+
+**Not moved.** Ignored files do not travel: they are mostly build output and
+caches, and there is no way to tell which of them the target should have.
+Submodule contents and LFS objects that were never pushed do not either. A
+bare repository, an unborn HEAD and a repository in the middle of an operation
+(merge, cherry-pick, revert, rebase, bisect) are refused, on either machine.
+The target's work tree must be at the same `subdir` as the pane's.
+
+### Scrollback
+
+tmux has no command that loads rows into a pane's history: rows get there only
+by scrolling off the top of the pane's main screen (fact 12). So the history
+travels as the bytes of a terminal session and is written to the new pane's
+terminal before the program starts. The pane's first process is `telepane
+teleport-run --history FILE [-- COMMAND...]` (hidden command), which writes
+the file to its terminal, deletes it, and executes the program in its place.
+`history.Capture` and `history.Replay` are the two ends.
+
+**Capture** is one tmux invocation: `display-message` for the cursor row and
+the size of the history, and `capture-pane -p -e -J -S - -E <end>`, so that
+the counts and the rows are of one instant.
+
+- `-J` joins the rows of a line that wrapped, and keeps the blanks a program
+  wrote at its end. Written into a pane of another width, the line wraps
+  again there. Without it a long line would be cut in rows of the source's
+  width.
+- Capture stops above the cursor row: the row of the prompt is the new shell's
+  to draw. On the alternate screen only the history is captured.
+- With `-e`, tmux prints only changes of attributes, so a row's colours depend
+  on the rows before it. Fact 3 says so for the rows of one command, and tmux
+  3.8a does keep the state across the lines of the output. The oldest lines are
+  dropped when the history is over the limit, so `normalize` makes each line
+  stand alone: it begins by setting the attributes in force, which it follows
+  with a small SGR parser, and ends by clearing them. Truncating at any line
+  is then safe.
+- Blank cells at the end of a line are dropped when they cannot be seen: no
+  background, reverse, underline, strikethrough or overline, and no open
+  hyperlink. A program such as zsh writes a row of spaces before every prompt;
+  replayed into a narrower pane they would wrap into blank rows.
+- The result is at most 16 MiB; the oldest lines are dropped to fit.
+
+**Replay** writes a reset, the lines, a line feed if the last one lacks it,
+and another reset. The lines that do not fit on the screen scroll into the
+history (fact 12), and the rest stay on the screen, above the prompt of the
+new shell. If the file cannot be read, the pane starts without scrollback and
+says so.
+
+Only shells get a scrollback: an agent draws its conversation again when it
+resumes. `--no-history` leaves it out.
+
+### Starting the program
+
+For a shell, the new window is a default tmux window, or with a scrollback the
+window runs `teleport-run --history`, which ends in `$SHELL` as a login shell
+(`/bin/sh` when unset).
+
+For Claude Code, the command is `claude --resume <id>` (`claude` when there is
+no transcript), and there are two ways to run it, chosen by `RootShell`:
+
+- **Started from a prompt** (`RootShell`): the new window has the user's shell,
+  and the command is typed into it with `send-keys -l` and Enter. The tty keeps
+  keystrokes until the shell reads, so it works before the prompt exists. A
+  shell finds `claude` as the user's shell does, with the PATH their startup
+  files build, and when the agent exits there is a shell, as on the source.
+- **Started as the pane's own command** (otherwise): `teleport-run -- claude
+  --resume <id>` executes it directly. When it is not in `PATH`, which in a
+  pane started by the daemon lacks what a shell's startup files add, the
+  places agents install themselves are tried: `~/.local/bin`, `~/.claude/local`,
+  `~/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. When it cannot start, the
+  pane says what to run by hand and becomes a shell, so that it does not close
+  before the user reads the reason.
+
+`CLAUDE_CONFIG_DIR` is set in the new window when the source had it set, or
+when the target's daemon has its own and the source used the default. The
+command is `claude --resume <id>` and nothing else: the options the agent
+was started with on the source (a model, a permission mode) are not carried.
+
+Typing a command into a new shell can fail where nobody sees it (startup files
+that read the terminal, an agent that is not installed). So after creating the
+window of an agent the daemon polls the pane's terminal for up to 10 s for a
+`claude` process and reports `started`. When none appears the import still
+succeeds, but the client leaves the old pane running, drops the source's
+files, exits non-zero and prints `resume`, the command that continues the
+conversation, since the transcript is already on the target.
+
+### Paths between homes
+
+A path under the source's home is the same path under the target's home, so
+`/home/me/src/api` on one machine is `/Users/me/src/api` on another. A path not
+under it is used as it is. `--dir` replaces the mapping for the pane's
+directory (not for the configuration directory). The target resolves symlinks
+in the directory it starts in, since the program will report that path as its
+own, and the transcript's slug is made from it.
+
+### Failure
+
+Order of what changes things on the target, and what a failure leaves:
+
+1. `prepare`: nothing.
+2. Writing the blobs: files in the staging directory, which the client removes
+   on a failure and the daemon after an hour otherwise. Each chunk written
+   refreshes the directory's age, so that a slow upload is not swept.
+3. Import, checks (the blobs, `--session` named a session that exists, the
+   checks of `prepare` again): nothing. The tmux session is checked here so
+   that a typo does not come after the work tree changed.
+4. Import, transcript: the transcript is on the target. A transcript that
+   differed and was replaced with `--replace-session` is not restored if a
+   later step fails; the old one is in its `.bak` file.
+5. Import, work tree: first-phase refusals leave it as it was, except for
+   objects that the bundle added. A failure in the second phase is a
+   `PartialError`: the work tree may be on the new branch or half changed, the
+   target keeps `refs/telepane/teleport/<id>`, and the message says so.
+6. Import, window: when the tmux window cannot be created, the work tree and
+   the transcript are already the source's, although the client reports that
+   the pane was left as it is.
+7. Import, agent: the window exists but the agent did not start in 10 s. The
+   client leaves the old pane running and prints how to resume.
+8. Finish on the source: the daemon checks that the pane is still what was
+   exported, and then kills it or turns it into a viewer.
+
+**What the client does.** When the target's import answers
+with an error, the target has given up: the client drops the files on both
+sides and says that the pane was not moved and still runs where it was. A lost connection during the import is different,
+because the daemon may be going on with it: the client drops only the
+source's files, leaves the target's alone, and says that the target may or may
+not have recreated the pane. The old pane is left as it is in both cases.
+
+**Checking the pane before closing it.** Minutes can pass between the export
+and the end: a large repository, a slow link. What the user or the agent starts
+in the pane in that time, an editor, another turn of the agent, exists
+nowhere else. So the export records in `meta.json` the pane, the kind of
+program, the pid of its owner and, for an agent, a stamp of the transcript
+(size and modification time). `finish` refuses to kill or respawn a pane unless
+`meta.json` names it and a fresh inspect of it, as for the export, succeeds
+with the same kind, pid and stamp. That fresh inspect also fails for an agent
+that is busy again and for other programs started since. When it refuses, the
+pane keeps running next to its copy and the client says that the pane now also
+runs on the target. `--force` skips the comparison, but `meta.json` must
+still name the pane. With `--keep` there is no pane to close and no check.
+
+On the source nothing visible changes before `finish`, and no ref is left in
+its repository after the export. A crash of the client between import and
+finish leaves both panes, which is safe; the staging directory on the source
+goes after an hour, when the next teleport starts there.
+
+### Limits
+
+- One agent, Claude Code. Another agent's pane is refused.
+- Only shells get a scrollback.
+- Only the conversation file (`.jsonl`) travels. The directories Claude Code
+  keeps beside it for a session are not carried.
+- The agent's own options are not carried; it resumes with `--resume` alone.
+- The environment of another process cannot be read on macOS, so there the
+  daemon's own `CLAUDE_CONFIG_DIR` is used for the source's agent.
+- Ignored files, the staging area (it arrives unstaged), the contents of
+  submodules, LFS objects that were never pushed, background jobs, shell
+  variables and the shell's command history do not travel. Outside a git
+  repository nothing in the directory is copied.
+- The source keeps its uncommitted copy of the work tree, which is stale once
+  the pane has moved. Moving the pane back needs that copy cleaned first,
+  since the target must be clean.
+- With `--keep`, the same session runs on two machines and the conversations
+  diverge.
+- The target must already have the clone, and it must be clean and not a
+  sparse checkout. Nothing clones a repository or stashes for the user.
+- A bundle or a transcript over 512 MiB is refused. A scrollback over 16 MiB
+  is cut to its newest lines.
 
 ## Milestones
 
