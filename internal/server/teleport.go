@@ -653,7 +653,8 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 	out.Pane, out.Window, out.Session, out.Started = res.Pane, res.Window, res.Session, true
 	if typed != "" {
 		// Typed before the shell reads: the terminal keeps it until then.
-		if _, err := s.o.Target.Run(ctx, "send-keys", "-t", res.Pane, "-l", "--", typed); err == nil {
+		_, err := s.o.Target.Run(ctx, "send-keys", "-t", res.Pane, "-l", "--", typed)
+		if err == nil {
 			_, err = s.o.Target.Run(ctx, "send-keys", "-t", res.Pane, "Enter")
 		}
 		if err != nil {

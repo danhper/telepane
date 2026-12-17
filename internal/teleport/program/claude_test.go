@@ -301,7 +301,9 @@ func TestTranscriptStamp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.WriteString("two\n")
+	if _, err := f.WriteString("two\n"); err != nil {
+		t.Fatal(err)
+	}
 	f.Close()
 	s2, _ := TranscriptStamp(p)
 	if s2 == s1 {
