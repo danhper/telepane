@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 
@@ -30,6 +31,7 @@ type Config struct {
 	Inventory Inventory `toml:"inventory"`
 	Mirror    []Mirror  `toml:"mirror"`
 	Viewer    Viewer    `toml:"viewer"`
+	Notify    Notify    `toml:"notify"`
 }
 
 // Listen configures the daemon's listener.
@@ -86,6 +88,43 @@ type Viewer struct {
 	Scrollback int `toml:"scrollback"`
 }
 
+// Notification routes, in Notify.Route.
+const (
+	// RouteActive shows a notification on the machine the user used last.
+	RouteActive = "active"
+	// RouteLocal shows it on the machine that received it.
+	RouteLocal = "local"
+	// RouteAll shows it on every online machine.
+	RouteAll = "all"
+)
+
+// DefaultAwayAfter is Notify.AwayAfter when the config does not set it.
+const DefaultAwayAfter = "10m"
+
+// Notify configures `telepane notify` and how the daemon shows notifications.
+type Notify struct {
+	// Command, when set, shows a notification instead of the built-in
+	// notifier. It is run without a shell. "{title}" and "{body}" inside an
+	// argument are replaced by the text; the environment also has
+	// TELEPANE_TITLE, TELEPANE_BODY, TELEPANE_HOST and TELEPANE_PANE.
+	Command []string `toml:"command"`
+	// Route is "active" (default), "local" or "all".
+	Route string `toml:"route"`
+	// AwayAfter is a duration such as "10m". When no machine has been used
+	// for that long, the user is away and notifications stay where they were
+	// raised.
+	AwayAfter string `toml:"away_after"`
+}
+
+// Away returns AwayAfter as a duration.
+func (n Notify) Away() time.Duration {
+	d, err := time.ParseDuration(n.AwayAfter)
+	if err != nil {
+		d, _ = time.ParseDuration(DefaultAwayAfter)
+	}
+	return d
+}
+
 // DefaultScrollback is Viewer.Scrollback when the config does not set it.
 const DefaultScrollback = 10_000
 
@@ -98,6 +137,7 @@ func Default() *Config {
 		Listen: Listen{Port: wire.DefaultPort},
 		Peers:  Peers{Discover: true},
 		Viewer: Viewer{Scrollback: DefaultScrollback},
+		Notify: Notify{Route: RouteActive, AwayAfter: DefaultAwayAfter},
 	}
 }
 
@@ -136,6 +176,17 @@ func (c *Config) validate() error {
 	}
 	if c.Viewer.Scrollback < 0 || c.Viewer.Scrollback > MaxScrollback {
 		return fmt.Errorf("viewer.scrollback %d is not between 0 and %d", c.Viewer.Scrollback, MaxScrollback)
+	}
+	switch c.Notify.Route {
+	case RouteActive, RouteLocal, RouteAll:
+	default:
+		return fmt.Errorf("notify.route %q is not %q, %q or %q", c.Notify.Route, RouteActive, RouteLocal, RouteAll)
+	}
+	if d, err := time.ParseDuration(c.Notify.AwayAfter); err != nil || d <= 0 {
+		return fmt.Errorf("notify.away_after %q is not a positive duration such as \"10m\"", c.Notify.AwayAfter)
+	}
+	if len(c.Notify.Command) > 0 && c.Notify.Command[0] == "" {
+		return errors.New("notify.command starts with an empty program name")
 	}
 	seen := map[string]bool{}
 	for i := range c.Mirror {

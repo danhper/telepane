@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/danhper/telepane/internal/wire"
 )
@@ -140,5 +141,32 @@ func TestPaths(t *testing.T) {
 	t.Setenv(EnvRuntimeDir, "/rt")
 	if Path() != "/elsewhere.toml" || RuntimeDir() != "/rt" {
 		t.Error("environment overrides not honoured")
+	}
+}
+
+func TestNotify(t *testing.T) {
+	cfg, err := Load(write(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Notify.Route != RouteActive || cfg.Notify.Away() != 10*time.Minute || len(cfg.Notify.Command) != 0 {
+		t.Fatalf("defaults = %+v", cfg.Notify)
+	}
+	cfg, err = Load(write(t, "[notify]\nroute = \"all\"\naway_after = \"90s\"\ncommand = [\"x\", \"{title}\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Notify.Route != RouteAll || cfg.Notify.Away() != 90*time.Second || len(cfg.Notify.Command) != 2 {
+		t.Fatalf("notify = %+v", cfg.Notify)
+	}
+	for _, bad := range []string{
+		"[notify]\nroute = \"everywhere\"\n",
+		"[notify]\naway_after = \"soon\"\n",
+		"[notify]\naway_after = \"-5m\"\n",
+		"[notify]\ncommand = [\"\"]\n",
+	} {
+		if _, err := Load(write(t, bad)); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
 	}
 }

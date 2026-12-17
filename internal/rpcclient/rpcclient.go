@@ -1,5 +1,5 @@
 // Package rpcclient calls the methods of a telepane daemon's RPC session
-// (docs/protocol.md): new-window, kill-pane and capture-pane.
+// (docs/protocol.md): new-window, kill-pane, capture-pane and notify.
 package rpcclient
 
 import (
@@ -109,4 +109,13 @@ func CapturePane(ctx context.Context, o Options, pane string, lines int) ([]stri
 // KillPane kills a pane on the daemon's tmux server.
 func KillPane(ctx context.Context, o Options, pane string) error {
 	return Call(ctx, o, wire.MethodKillPane, wire.PaneRef{Pane: pane}, nil)
+}
+
+// Notify raises a notification through the daemon.
+func Notify(ctx context.Context, o Options, p wire.NotifyParams) (*wire.NotifyResult, error) {
+	var res wire.NotifyResult
+	if err := Call(ctx, o, wire.MethodNotify, p, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }

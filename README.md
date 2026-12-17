@@ -74,6 +74,7 @@ telepane open duvel:%12              # same, in its own local tmux window (or fo
 telepane new --host duvel --dir /home/me/src/api -- claude
 telepane kill duvel:%12
 telepane capture --lines 5 duvel:%12   # print what a pane shows, as plain text
+telepane notify --title "Claude" "needs your permission"   # show it where you are
 ```
 
 `attach` takes over the terminal until the remote pane closes; closing the local
@@ -102,6 +103,13 @@ screen arrive last.
   the tmux pane the viewer runs in). `0` turns it off: the viewer then stays on
   the alternate screen and never touches your scrollback.
 
+`notify` is for hooks that run in a pane (an agent's "needs your permission"):
+the notification is shown on the machine you used last, once, and not while you
+are looking at that pane. `--pane %ID` (default `$TMUX_PANE`) says which pane it
+is about, `--key K` drops repeats within 30 s, `--local` skips the routing. It
+exits non-zero when the local daemon cannot be reached, so a hook can fall back
+to its own notifier.
+
 ## Configuration
 
 `~/.config/telepane/config.toml` is optional. Everything has a default.
@@ -128,6 +136,11 @@ include = ["*/panes/*.json", "*/activity/*.jsonl"]
 
 [viewer]
 scrollback = 10000           # lines of a remote pane's history kept locally; 0: none
+
+[notify]
+route = "active"             # "active": the machine you used last; "local"; "all"
+away_after = "10m"           # nobody used any machine for this long: show it where it was raised
+# command = ["my-notifier", "{title}", "{body}"]   # instead of osascript / notify-send
 ```
 
 `telepane config` prints what is in effect. Restart the service after a change:
