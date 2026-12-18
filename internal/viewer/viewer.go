@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -184,7 +185,7 @@ type viewer struct {
 	evTimer    *time.Timer
 
 	escState   detachEscState
-	escBracket bool
+	escBracket bracketTracker
 
 	pending      []pendingInput
 	pendingBytes int
@@ -193,12 +194,12 @@ type viewer struct {
 	copier *copier
 	// Image paste: the paste in progress, the last image uploaded, and
 	// whether the user's input is inside a bracketed paste.
-	paste      pasteState
-	pasteGen   uint64
-	pasteCh    chan pasteResult
-	pasteTimer *time.Timer
-	sent       *sentImage
-	inBracket  bool
+	paste        pasteState
+	pasteGen     uint64
+	pasteCh      chan pasteResult
+	pasteTimer   *time.Timer
+	sent         *sentImage
+	pasteBracket bracketTracker
 
 	// owned reports that the terminal's scrollback may hold rows of the
 	// remote pane: a frame was drawn with scrollback on. From then on the
@@ -529,6 +530,9 @@ func (v *viewer) drop(why string) {
 	v.log.Debug("dropping connection", "why", why)
 	v.sess = nil
 	v.state = nil
+	v.sent = nil
+	v.escBracket.reset()
+	v.pasteBracket.reset()
 	close(s.stop)
 	// Closing the connection ends a write in progress at once.
 	_ = s.conn.Close()
@@ -661,34 +665,28 @@ func (v *viewer) onInput(chunk []byte) bool {
 // filterDetach scans chunk for the local "~." detach sequence at line starts
 // outside bracketed pastes.
 func (v *viewer) filterDetach(chunk []byte) ([]byte, bool) {
-	if v.escState == escNone && !v.escBracket && !bytes.ContainsAny(chunk, "\r\n\x1b") {
+	if v.escState == escNone && !v.escBracket.in && v.escBracket.n == 0 && !bytes.ContainsAny(chunk, "\r\n\x1b") {
 		return chunk, false
 	}
 	out := make([]byte, 0, len(chunk)+1)
 	for i := 0; i < len(chunk); i++ {
-		rest := chunk[i:]
-		if !v.escBracket && bytes.HasPrefix(rest, pasteStart) {
-			if v.escState == escTilde {
+		c := chunk[i]
+		wasIn := v.escBracket.in
+		v.escBracket.step(c)
+		if v.escBracket.in {
+			if !wasIn && v.escState == escTilde {
 				out = append(out, '~')
 				v.escState = escNone
 			}
-			v.escBracket = true
-			out = append(out, pasteStart...)
-			i += len(pasteStart) - 1
+			out = append(out, c)
 			continue
 		}
-		if v.escBracket {
-			if bytes.HasPrefix(rest, pasteEnd) {
-				v.escBracket = false
-				out = append(out, pasteEnd...)
-				i += len(pasteEnd) - 1
-				v.escState = escNone
-				continue
-			}
-			out = append(out, chunk[i])
+		if wasIn {
+			// Closing byte of pasteEnd (\x1b[201~).
+			out = append(out, c)
+			v.escState = escNone
 			continue
 		}
-		c := chunk[i]
 		switch v.escState {
 		case escLineStart:
 			if c == '~' {
@@ -745,6 +743,9 @@ func shortDialError(err error) string {
 
 // queueInput sends chunk to the daemon, or keeps it while disconnected.
 func (v *viewer) queueInput(chunk []byte) {
+	if off := v.p.CropOffset(); off > 0 && v.state != nil && hasMouseMode(v.state.Modes.Private) {
+		chunk = adjustMouseY(chunk, off, v.state.Rows)
+	}
 	p := pendingInput{at: time.Now(), data: chunk}
 	if v.sess != nil && v.sendInput(p) {
 		return
@@ -834,6 +835,10 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 			return "", false, nil
 		}
 		v.state, v.shown = next, next
+		if !slices.Contains(next.Modes.Private, 2004) {
+			v.escBracket.reset()
+			v.pasteBracket.reset()
+		}
 		// Without scrollback everything is drawn on the alternate screen. With
 		// it the terminal follows the pane, so that a program on the pane's
 		// main screen is shown on the terminal's, above which the scrollback
@@ -870,6 +875,9 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 				return "", false, fmt.Errorf("terminal: %w", werr)
 			}
 		case wire.EventClipboard:
+			// A remote copy replaces what was on the remote clipboard, so do
+			// not assume a previously uploaded image is still there.
+			v.sent = nil
 			if v.copier != nil {
 				v.copier.put(m.Data)
 			}

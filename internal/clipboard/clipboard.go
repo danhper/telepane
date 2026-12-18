@@ -144,37 +144,13 @@ type display struct {
 	env     []string
 }
 
-// display finds the Wayland or X11 display, from the environment or, for a
-// daemon started without one, from the sockets the session left in the
-// runtime directory and /tmp/.X11-unix.
-func (s *System) display() (display, bool) {
-	if s.Getenv("WAYLAND_DISPLAY") != "" {
-		return display{wayland: true}, true
-	}
-	if rt := s.Getenv("XDG_RUNTIME_DIR"); rt != "" {
-		matches, _ := s.Glob(filepath.Join(rt, "wayland-[0-9]*"))
-		for _, m := range matches {
-			if !strings.HasSuffix(m, ".lock") {
-				return display{wayland: true, env: []string{"WAYLAND_DISPLAY=" + filepath.Base(m)}}, true
-			}
-		}
-	}
-	if s.Getenv("DISPLAY") != "" {
-		return display{}, true
-	}
-	if matches, _ := s.Glob("/tmp/.X11-unix/X[0-9]*"); len(matches) > 0 {
-		slices.Sort(matches)
-		return display{env: []string{"DISPLAY=:" + strings.TrimPrefix(filepath.Base(matches[0]), "X")}}, true
-	}
-	return display{}, false
-}
-
 // textCmd returns the command that copies its standard input, if there is
 // one. Only a display named in the environment counts: a viewer without one
 // is in an ssh session or a console, where the terminal is the clipboard.
 func (s *System) textCmd() (Cmd, bool) {
 	if s.GOOS == "darwin" {
-		return Cmd{Name: "pbcopy"}, s.Run.LookPath("pbcopy")
+		// Force UTF-8 so non-ASCII text is not mangled when LC_CTYPE is C/unset.
+		return Cmd{Name: "pbcopy", Env: []string{"LC_CTYPE=UTF-8"}}, s.Run.LookPath("pbcopy")
 	}
 	if s.Getenv("WAYLAND_DISPLAY") != "" && s.Run.LookPath("wl-copy") {
 		return Cmd{Name: "wl-copy", Detached: true}, true
@@ -248,14 +224,14 @@ func (s *System) Image(ctx context.Context) ([]byte, error) {
 	if s.GOOS == "darwin" {
 		return s.darwinImage(ctx)
 	}
-	// As for text, only a display named in the environment counts.
-	wayland := s.Getenv("WAYLAND_DISPLAY") != ""
+	// As for text, only a display named in the environment counts. Fall back
+	// from Wayland to XWayland (DISPLAY + xclip) when wl-paste is missing.
 	var list, get Cmd
 	switch {
-	case wayland && s.Run.LookPath("wl-paste"):
+	case s.Getenv("WAYLAND_DISPLAY") != "" && s.Run.LookPath("wl-paste"):
 		list = Cmd{Name: "wl-paste", Args: []string{"--list-types"}}
 		get = Cmd{Name: "wl-paste", Args: []string{"--no-newline", "--type", "image/png"}}
-	case !wayland && s.Getenv("DISPLAY") != "" && s.Run.LookPath("xclip"):
+	case s.Getenv("DISPLAY") != "" && s.Run.LookPath("xclip"):
 		list = Cmd{Name: "xclip", Args: []string{"-selection", "clipboard", "-t", "TARGETS", "-o"}}
 		get = Cmd{Name: "xclip", Args: []string{"-selection", "clipboard", "-t", "image/png", "-o"}}
 	default:
@@ -310,19 +286,41 @@ func (s *System) SetImage(ctx context.Context, path string) error {
 		_, err := s.Run.Run(ctx, jxa(darwinWriteImage, path))
 		return err
 	}
-	d, ok := s.display()
-	if !ok {
-		return ErrUnavailable
-	}
-	switch {
-	case d.wayland && s.Run.LookPath("wl-copy"):
+	if d, ok := s.waylandDisplay(); ok && s.Run.LookPath("wl-copy") {
 		_, err := s.Run.Run(ctx, Cmd{Name: "wl-copy", Args: []string{"--type", "image/png"}, Env: d.env, StdinFile: path, Detached: true})
 		return err
-	case !d.wayland && s.Run.LookPath("xclip"):
+	}
+	if d, ok := s.x11Display(); ok && s.Run.LookPath("xclip") {
 		_, err := s.Run.Run(ctx, Cmd{Name: "xclip", Args: []string{"-selection", "clipboard", "-t", "image/png", "-i", path}, Env: d.env, Detached: true})
 		return err
 	}
 	return ErrUnavailable
+}
+
+func (s *System) waylandDisplay() (display, bool) {
+	if s.Getenv("WAYLAND_DISPLAY") != "" {
+		return display{wayland: true}, true
+	}
+	if rt := s.Getenv("XDG_RUNTIME_DIR"); rt != "" {
+		matches, _ := s.Glob(filepath.Join(rt, "wayland-[0-9]*"))
+		for _, m := range matches {
+			if !strings.HasSuffix(m, ".lock") {
+				return display{wayland: true, env: []string{"WAYLAND_DISPLAY=" + filepath.Base(m)}}, true
+			}
+		}
+	}
+	return display{}, false
+}
+
+func (s *System) x11Display() (display, bool) {
+	if s.Getenv("DISPLAY") != "" {
+		return display{}, true
+	}
+	if matches, _ := s.Glob("/tmp/.X11-unix/X[0-9]*"); len(matches) > 0 {
+		slices.Sort(matches)
+		return display{env: []string{"DISPLAY=:" + strings.TrimPrefix(filepath.Base(matches[0]), "X")}}, true
+	}
+	return display{}, false
 }
 
 // TmuxBuffer copies text into a new buffer of a tmux server, with -w so that
