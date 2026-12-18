@@ -517,6 +517,8 @@ func TestTinyTerminalClamped(t *testing.T) {
 	if c.hello.Attach.Cols != minAttachSize || c.hello.Attach.Rows != minAttachSize {
 		t.Fatalf("hello size = %dx%d, want %dx%d", c.hello.Attach.Cols, c.hello.Attach.Rows, minAttachSize, minAttachSize)
 	}
+	c.send(t, frameFor(nil, mkState(2, 2, "x"), 1))
+	next[*wire.Ack](t, c)
 	h.term.setSize(1, 1)
 	rs := next[*wire.Resize](t, c)
 	if rs.Cols != minAttachSize || rs.Rows != minAttachSize {
