@@ -166,8 +166,14 @@ func NewWindow(ctx context.Context, o Options, p wire.NewWindowParams) (*wire.Ne
 // CapturePane returns the last lines rows (all of them when lines is zero) that
 // a pane on the daemon's tmux server shows, as plain text.
 func CapturePane(ctx context.Context, o Options, pane string, lines int) ([]string, error) {
+	return CapturePaneWithOptions(ctx, o, wire.CapturePaneParams{Pane: pane, Lines: lines})
+}
+
+// CapturePaneWithOptions captures a remote pane with the given options (lines,
+// ANSI escape sequences, and scrollback history).
+func CapturePaneWithOptions(ctx context.Context, o Options, p wire.CapturePaneParams) ([]string, error) {
 	var res wire.CapturePaneResult
-	if err := Call(ctx, o, wire.MethodCapturePane, wire.CapturePaneParams{Pane: pane, Lines: lines}, &res); err != nil {
+	if err := Call(ctx, o, wire.MethodCapturePane, p, &res); err != nil {
 		return nil, err
 	}
 	return res.Rows, nil

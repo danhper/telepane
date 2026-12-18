@@ -27,9 +27,10 @@ var viewerExecutable string
 
 func newOpenCmd() *cobra.Command {
 	var addr, name string
-	var printOnly bool
+	var printOnly, readOnly bool
+	scrollback := -1
 	cmd := &cobra.Command{
-		Use:   "open [--addr HOST:PORT] [--name NAME] [--print] TARGET",
+		Use:   "open [--addr HOST:PORT] [--name NAME] [--read-only] [--scrollback LINES] [--print] TARGET",
 		Short: "Show a remote pane in a window of the local tmux, or focus the one that does",
 		Long: `Show a tmux pane from another machine in this terminal.
 
@@ -39,16 +40,20 @@ The window closes when the viewer exits. Outside tmux, open is 'telepane attach'
 
 TARGET is HOST:PANE, as for attach. --print only prints the window id and leaves
 the focus alone.`,
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeTargets,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("scrollback") && (scrollback < 0 || scrollback > config.MaxScrollback) {
+				return fmt.Errorf("--scrollback %d is not between 0 and %d", scrollback, config.MaxScrollback)
+			}
 			local, ok, err := localTmuxFromEnv()
 			if err != nil {
 				return err
 			}
 			if !ok {
-				return runAttach(cmd, args[0], addr, false, -1)
+				return runAttach(cmd, args[0], addr, readOnly, scrollback)
 			}
-			win, err := openWindow(cmd.Context(), local, args[0], addr, name, !printOnly)
+			win, err := openWindow(cmd.Context(), local, args[0], addr, name, !printOnly, readOnly, scrollback)
 			if err != nil {
 				return err
 			}
@@ -60,6 +65,8 @@ the focus alone.`,
 	}
 	cmd.Flags().StringVar(&addr, "addr", "", "daemon address HOST:PORT")
 	cmd.Flags().StringVar(&name, "name", "", "window name (the host is appended)")
+	cmd.Flags().BoolVar(&readOnly, "read-only", false, "watch only: send no input and never resize the pane")
+	cmd.Flags().IntVar(&scrollback, "scrollback", -1, "lines of the pane's history to keep in this terminal's scrollback (0: none)")
 	cmd.Flags().BoolVar(&printOnly, "print", false, "print the local window id and do not change focus")
 	return cmd
 }
@@ -106,7 +113,7 @@ func (l *localTmux) resolveSession(ctx context.Context) string {
 
 // openWindow makes sure a local window shows the target and returns its id.
 // With focus it also brings that window in front of the invoking client.
-func openWindow(ctx context.Context, l *localTmux, target, addr, name string, focus bool) (string, error) {
+func openWindow(ctx context.Context, l *localTmux, target, addr, name string, focus, readOnly bool, scrollback int) (string, error) {
 	host, pane, err := parseTarget(target, addr != "")
 	if err != nil {
 		return "", err
@@ -119,7 +126,7 @@ func openWindow(ctx context.Context, l *localTmux, target, addr, name string, fo
 		return "", err
 	}
 	if win == "" {
-		win, err = l.createWindow(ctx, session, key, host, pane, addr, name)
+		win, err = l.createWindow(ctx, session, key, host, pane, addr, name, readOnly, scrollback)
 		if err != nil {
 			return "", err
 		}
@@ -155,7 +162,7 @@ func (l *localTmux) findWindow(ctx context.Context, key string) (string, error) 
 	return "", nil
 }
 
-func (l *localTmux) createWindow(ctx context.Context, session, key, host, pane, addr, name string) (string, error) {
+func (l *localTmux) createWindow(ctx context.Context, session, key, host, pane, addr, name string, readOnly bool, scrollback int) (string, error) {
 	exe := viewerExecutable
 	if exe == "" {
 		var err error
@@ -173,6 +180,12 @@ func (l *localTmux) createWindow(ctx context.Context, session, key, host, pane, 
 	argv = append(argv, "attach")
 	if addr != "" {
 		argv = append(argv, "--addr", addr)
+	}
+	if readOnly {
+		argv = append(argv, "--read-only")
+	}
+	if scrollback >= 0 {
+		argv = append(argv, "--scrollback", strconv.Itoa(scrollback))
 	}
 	attachTarget := pane
 	if host != "" {

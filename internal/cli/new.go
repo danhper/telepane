@@ -63,6 +63,7 @@ most recently active session on HOST.`,
 		},
 	}
 	cmd.Flags().StringVar(&f.host, "host", "", "the machine to create the window on (or pre-select with --pick / --popup)")
+	_ = cmd.RegisterFlagCompletionFunc("host", completeHosts(false))
 	cmd.Flags().StringVar(&f.dir, "dir", "", "absolute working directory on HOST")
 	cmd.Flags().StringVar(&f.name, "name", "", "window name")
 	cmd.Flags().StringVar(&f.session, "session", "", "tmux session on HOST")
@@ -153,7 +154,7 @@ func runNew(cmd *cobra.Command, f newFlags, command []string) error {
 	if f.noOpen {
 		return nil
 	}
-	_, err = openWindow(cmd.Context(), local, target, f.addr, f.name, true)
+	_, err = openWindow(cmd.Context(), local, target, f.addr, f.name, true, false, -1)
 	return err
 }
 
