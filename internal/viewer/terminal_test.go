@@ -116,4 +116,13 @@ func TestOSTerminalNeedsTerminal(t *testing.T) {
 	if _, err := OSTerminal(r, w); err == nil {
 		t.Fatal("OSTerminal accepted a pipe")
 	}
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Skipf("no pseudo-terminal: %v", err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	if _, err := OSTerminal(slave, w); err == nil {
+		t.Fatal("OSTerminal accepted a piped stdout")
+	}
 }

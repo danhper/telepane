@@ -34,12 +34,15 @@ type osTerminal struct {
 	once    sync.Once
 }
 
-// OSTerminal is the real terminal on in and out. It fails if in is not a
+// OSTerminal is the real terminal on in and out. It fails if either is not a
 // terminal. Resized is driven by SIGWINCH. The returned Terminal also
 // implements io.Closer, which stops the signal handling.
 func OSTerminal(in, out *os.File) (Terminal, error) {
 	if !term.IsTerminal(int(in.Fd())) {
-		return nil, errors.New("input is not a terminal")
+		return nil, errors.New("stdin is not a terminal")
+	}
+	if !term.IsTerminal(int(out.Fd())) {
+		return nil, errors.New("stdout is not a terminal")
 	}
 	t := &osTerminal{
 		in: in, out: out,

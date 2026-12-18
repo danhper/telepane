@@ -36,19 +36,20 @@ func eventually(t *testing.T, what string, cond func() bool) {
 func fast(t *testing.T) {
 	t.Helper()
 	type timings struct {
-		ping, silence, bmin, bmax, age, notice, write time.Duration
-		bytes, queue                                  int
+		ping, silence, bmin, bmax, dialErr, age, notice, write time.Duration
+		bytes, queue                                           int
 	}
-	old := timings{pingInterval, silenceTimeout, backoffMin, backoffMax, inputMaxAge, noticeTTL, writeTimeout, inputMaxBytes, outQueueLen}
+	old := timings{pingInterval, silenceTimeout, backoffMin, backoffMax, dialErrDelay, inputMaxAge, noticeTTL, writeTimeout, inputMaxBytes, outQueueLen}
 	pingInterval = time.Hour
 	silenceTimeout = time.Hour
 	backoffMin = time.Millisecond
 	backoffMax = 5 * time.Millisecond
+	dialErrDelay = time.Hour
 	inputMaxAge = 5 * time.Second
 	inputMaxBytes = 4096
 	noticeTTL = time.Hour
 	t.Cleanup(func() {
-		pingInterval, silenceTimeout, backoffMin, backoffMax = old.ping, old.silence, old.bmin, old.bmax
+		pingInterval, silenceTimeout, backoffMin, backoffMax, dialErrDelay = old.ping, old.silence, old.bmin, old.bmax, old.dialErr
 		inputMaxAge, noticeTTL, writeTimeout = old.age, old.notice, old.write
 		inputMaxBytes, outQueueLen = old.bytes, old.queue
 	})

@@ -120,10 +120,12 @@ telepane notify --title "Claude" "needs your permission"   # show it where you a
 ```
 
 `attach` takes over the terminal until the remote pane closes; closing the local
-tmux window or pane detaches and leaves the remote program running. While you
-type in a viewer, the remote pane takes the size of your terminal. If someone
-types at the remote machine, its window goes back to that machine's size until
-you type again.
+tmux window or pane detaches and leaves the remote program running. Outside
+tmux, press `Enter ~ .` to detach (`~~` sends a literal `~`); in `--read-only`
+mode press `q` or `Ctrl-C`, and while waiting for the first connection press
+`Ctrl-C`. While you type in a viewer, the remote pane takes the size of your
+terminal. If someone types at the remote machine, its window goes back to that
+machine's size until you type again.
 
 ### Scrollback
 

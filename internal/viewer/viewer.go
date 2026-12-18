@@ -3,11 +3,13 @@
 package viewer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -22,6 +24,7 @@ var (
 	silenceTimeout   = 6 * time.Second
 	backoffMin       = 100 * time.Millisecond
 	backoffMax       = 2 * time.Second
+	dialErrDelay     = 2 * time.Second
 	inputMaxAge      = 5 * time.Second
 	inputMaxBytes    = 4 << 10
 	noticeTTL        = 4 * time.Second
@@ -30,6 +33,10 @@ var (
 	dialTimeout      = 5 * time.Second
 	outQueueLen      = 256
 )
+
+// minAttachSize matches the daemon's minimum accepted attach/resize dimension,
+// so a transiently tiny terminal split is clamped instead of rejected.
+const minAttachSize = 2
 
 // Options configures Run.
 type Options struct {
@@ -88,6 +95,7 @@ func Run(ctx context.Context, o Options) (message string, err error) {
 	}
 	p := frame.NewPainter(o.Term, cols, rows)
 	p.ClearSaves(o.ClearSaves)
+	p.SetMirrorModes(!o.ReadOnly)
 	// One deferred function so the order holds on every path, panics included:
 	// the painter leaves the alternate screen before the mode is restored.
 	defer func() {
@@ -164,15 +172,19 @@ type viewer struct {
 	state      *frame.State // per connection; nil until its first frame
 	shown      *frame.State // what is on screen, for repaints
 
-	sess    *session
-	dialing bool
-	dialCh  chan dialResult
-	retry   *time.Timer
-	backoff time.Duration
+	sess      *session
+	dialing   bool
+	dialCh    chan dialResult
+	dialSince time.Time
+	retry     *time.Timer
+	backoff   time.Duration
 
 	connNotice string
 	evNotice   string
 	evTimer    *time.Timer
+
+	escState   detachEscState
+	escBracket bool
 
 	pending      []pendingInput
 	pendingBytes int
@@ -222,6 +234,9 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 		v.wg.Wait()
 		select {
 		case r := <-v.dialCh:
+			if r.wc != nil {
+				r.wc.Close()
+			}
 			if r.conn != nil {
 				_ = r.conn.Close()
 			}
@@ -271,7 +286,9 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 		case <-ctx.Done():
 			return "detached", nil
 		case chunk := <-inputCh:
-			v.onInput(chunk)
+			if v.onInput(chunk) {
+				return "detached", nil
+			}
 		case rerr := <-inputErr:
 			v.log.Debug("terminal read ended", "err", rerr)
 			return errTerminalClosed.Error(), nil
@@ -323,7 +340,7 @@ func (v *viewer) readInput(done <-chan struct{}, out chan<- []byte, errc chan<- 
 	buf := make([]byte, 4096)
 	for {
 		n, err := v.o.Term.Read(buf)
-		if n > 0 && !v.o.ReadOnly {
+		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
 			select {
 			case out <- chunk:
@@ -343,12 +360,19 @@ func (v *viewer) readInput(done <-chan struct{}, out chan<- []byte, errc chan<- 
 
 func (v *viewer) startDial() {
 	v.dialing = true
-	cols, rows := v.cols, v.rows
+	if v.dialSince.IsZero() {
+		v.dialSince = time.Now()
+	}
+	cols, rows := clampSize(v.cols, v.rows)
 	v.wg.Add(1)
 	go func() {
 		defer v.wg.Done()
 		v.dialCh <- v.dial(cols, rows)
 	}()
+}
+
+func clampSize(cols, rows int) (int, int) {
+	return max(cols, minAttachSize), max(rows, minAttachSize)
 }
 
 func (v *viewer) dial(cols, rows int) dialResult {
@@ -405,9 +429,22 @@ func (v *viewer) onDialed(r dialResult) (reject, err error) {
 	}
 	if r.err != nil {
 		v.log.Debug("connect failed", "err", r.err)
+		if !v.dialSince.IsZero() && time.Since(v.dialSince) >= dialErrDelay {
+			prefix := "reconnecting to "
+			suffix := ""
+			if v.shown == nil {
+				prefix = "connecting to "
+				suffix = " (Ctrl-C to quit)"
+			}
+			v.connNotice = prefix + v.o.Label + ": " + shortDialError(r.err) + suffix
+			if err := v.refreshNotice(); err != nil {
+				return nil, err
+			}
+		}
 		v.scheduleRetry()
 		return nil, nil
 	}
+	v.dialSince = time.Time{}
 	v.backoff = backoffMin
 	s := &session{
 		conn: r.conn, wc: r.wc,
@@ -433,8 +470,9 @@ func (v *viewer) onDialed(r dialResult) (reject, err error) {
 		swg.Wait()
 		s.wc.Close()
 	}()
-	if r.cols != v.cols || r.rows != v.rows {
-		v.send(&wire.Resize{Cols: v.cols, Rows: v.rows})
+	cols, rows := clampSize(v.cols, v.rows)
+	if r.cols != cols || r.rows != rows {
+		v.send(&wire.Resize{Cols: cols, Rows: rows})
 	}
 	v.flushPending()
 	return nil, nil
@@ -501,6 +539,10 @@ func (v *viewer) drop(why string) {
 	if v.runCtx.Err() != nil {
 		return
 	}
+	// Release remote mouse/input modes while disconnected so local selection
+	// and scrolling still work on the frozen screen.
+	_ = v.p.ResetInputModes()
+	v.dialSince = time.Now()
 	v.connNotice = "reconnecting to " + v.o.Label + "..."
 	_ = v.refreshNotice() // a failing terminal shows on the next paint
 	v.scheduleRetry()
@@ -573,21 +615,132 @@ func (v *viewer) sendInput(p pendingInput) bool {
 	return v.sendAt(&wire.Input{Seq: v.sess.seq, Data: p.data}, p.at)
 }
 
-// onInput handles what the user typed. A paste key starts an image paste,
-// and holds itself and everything typed after it until the paste is done.
-func (v *viewer) onInput(chunk []byte) {
+type detachEscState int
+
+const (
+	escLineStart detachEscState = iota
+	escNone
+	escTilde
+)
+
+// onInput handles what the user typed and reports whether the user asked to
+// detach locally. In read-only mode, 'q' and Ctrl-C detach and all other bytes
+// are dropped. While waiting for the first frame, Ctrl-C detaches. Otherwise,
+// an SSH-style "~." after a newline (or at the start of input, outside
+// bracketed paste) detaches, and "~~" sends a literal "~".
+func (v *viewer) onInput(chunk []byte) bool {
+	if v.o.ReadOnly {
+		return bytes.IndexAny(chunk, "q\x03") >= 0
+	}
+	if v.shown == nil && bytes.IndexByte(chunk, 0x03) >= 0 {
+		return true
+	}
 	if v.paste.active {
 		v.paste.held = append(v.paste.held, chunk...)
-		return
+		return false
+	}
+	var detach bool
+	chunk, detach = v.filterDetach(chunk)
+	if detach {
+		return true
+	}
+	if len(chunk) == 0 {
+		return false
 	}
 	if i, n := v.findPasteKey(chunk); i >= 0 {
 		if i > 0 {
 			v.queueInput(chunk[:i])
 		}
 		v.startPaste(chunk[i:], n)
-		return
+		return false
 	}
 	v.queueInput(chunk)
+	return false
+}
+
+// filterDetach scans chunk for the local "~." detach sequence at line starts
+// outside bracketed pastes.
+func (v *viewer) filterDetach(chunk []byte) ([]byte, bool) {
+	if v.escState == escNone && !v.escBracket && !bytes.ContainsAny(chunk, "\r\n\x1b") {
+		return chunk, false
+	}
+	out := make([]byte, 0, len(chunk)+1)
+	for i := 0; i < len(chunk); i++ {
+		rest := chunk[i:]
+		if !v.escBracket && bytes.HasPrefix(rest, pasteStart) {
+			if v.escState == escTilde {
+				out = append(out, '~')
+				v.escState = escNone
+			}
+			v.escBracket = true
+			out = append(out, pasteStart...)
+			i += len(pasteStart) - 1
+			continue
+		}
+		if v.escBracket {
+			if bytes.HasPrefix(rest, pasteEnd) {
+				v.escBracket = false
+				out = append(out, pasteEnd...)
+				i += len(pasteEnd) - 1
+				v.escState = escNone
+				continue
+			}
+			out = append(out, chunk[i])
+			continue
+		}
+		c := chunk[i]
+		switch v.escState {
+		case escLineStart:
+			if c == '~' {
+				v.escState = escTilde
+			} else {
+				out = append(out, c)
+				if c != '\r' && c != '\n' {
+					v.escState = escNone
+				}
+			}
+		case escTilde:
+			switch c {
+			case '.':
+				v.escState = escNone
+				return nil, true
+			case '~':
+				out = append(out, '~')
+				v.escState = escNone
+			default:
+				out = append(out, '~', c)
+				if c == '\r' || c == '\n' {
+					v.escState = escLineStart
+				} else {
+					v.escState = escNone
+				}
+			}
+		case escNone:
+			out = append(out, c)
+			if c == '\r' || c == '\n' {
+				v.escState = escLineStart
+			}
+		}
+	}
+	return out, false
+}
+
+// shortDialError extracts a concise human-readable reason from a dial error
+// for the top-right status notice.
+func shortDialError(err error) string {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Err != nil {
+		err = opErr.Err
+	}
+	var sysErr *os.SyscallError
+	if errors.As(err, &sysErr) && sysErr.Err != nil {
+		err = sysErr.Err
+	}
+	msg := err.Error()
+	if len(msg) > 48 {
+		msg = msg[:48]
+	}
+	return msg
 }
 
 // queueInput sends chunk to the daemon, or keeps it while disconnected.
@@ -649,7 +802,8 @@ func (v *viewer) onResize() error {
 	if perr != nil {
 		return fmt.Errorf("terminal: %w", perr)
 	}
-	v.send(&wire.Resize{Cols: cols, Rows: rows})
+	c, r := clampSize(cols, rows)
+	v.send(&wire.Resize{Cols: c, Rows: r})
 	return nil
 }
 

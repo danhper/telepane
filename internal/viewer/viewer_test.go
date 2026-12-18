@@ -423,3 +423,119 @@ func TestFullQueueDropsConnection(t *testing.T) {
 	}
 	h.d.accept(t)
 }
+
+func TestReadOnlyDetach(t *testing.T) {
+	for name, key := range map[string]string{"q": "q", "ctrl-c": "\x03"} {
+		t.Run(name, func(t *testing.T) {
+			h := start(t, func(o *Options) { o.ReadOnly = true })
+			c := h.d.accept(t)
+			s := mkState(40, 10, "hi")
+			s.Modes = wire.Modes{Private: []int{1000, 1006}}
+			c.send(t, frameFor(nil, s, 1))
+			next[*wire.Ack](t, c)
+			if strings.Contains(string(h.term.output()), "\x1b[?1000h") {
+				t.Fatal("read-only viewer enabled mouse tracking")
+			}
+			h.term.type_(t, key)
+			r := h.wait()
+			if r.err != nil || r.msg != "detached" {
+				t.Fatalf("result = %+v, want detached", r)
+			}
+			h.term.checkRestored(t)
+		})
+	}
+}
+
+func TestCtrlCWhileConnectingDetaches(t *testing.T) {
+	h := start(t, nil)
+	h.blocked.Store(true)
+	h.waitOutputContains("connecting to duvel...")
+	h.term.type_(t, "\x03")
+	r := h.wait()
+	if r.err != nil || r.msg != "detached" {
+		t.Fatalf("result = %+v, want detached", r)
+	}
+	h.term.checkRestored(t)
+}
+
+func TestTildeDotDetachAndEscape(t *testing.T) {
+	h := start(t, nil)
+	c := h.d.accept(t)
+	s := mkState(40, 10, "prompt")
+	c.send(t, frameFor(nil, s, 1))
+	next[*wire.Ack](t, c)
+
+	// Mid-line "~." and pasted "\n~." are forwarded literally; "~~" sends one "~".
+	h.term.type_(t, "a~.")
+	in := next[*wire.Input](t, c)
+	if string(in.Data) != "a~." {
+		t.Fatalf("mid-line input = %q, want a~.", in.Data)
+	}
+	h.term.type_(t, "\r~~")
+	in = next[*wire.Input](t, c)
+	if string(in.Data) != "\r~" {
+		t.Fatalf("escaped tilde = %q, want \\r~", in.Data)
+	}
+	h.term.type_(t, "\r~/dir")
+	in = next[*wire.Input](t, c)
+	if string(in.Data) != "\r~/dir" {
+		t.Fatalf("tilde path = %q, want \\r~/dir", in.Data)
+	}
+	h.term.type_(t, "\x1b[200~\n~.\x1b[201~")
+	in = next[*wire.Input](t, c)
+	if string(in.Data) != "\x1b[200~\n~.\x1b[201~" {
+		t.Fatalf("bracketed paste = %q", in.Data)
+	}
+
+	// Enter then "~" then "." across separate reads detaches.
+	h.term.type_(t, "\r~")
+	in = next[*wire.Input](t, c)
+	if string(in.Data) != "\r" {
+		t.Fatalf("before held tilde = %q, want \\r", in.Data)
+	}
+	h.term.type_(t, ".")
+	r := h.wait()
+	if r.err != nil || r.msg != "detached" {
+		t.Fatalf("result = %+v, want detached", r)
+	}
+	h.term.checkRestored(t)
+}
+
+func TestDialErrorShownInNotice(t *testing.T) {
+	h := startTuned(t, func() { dialErrDelay = 0 }, nil)
+	h.blocked.Store(true)
+	h.waitOutputContains("blocked by test")
+	h.waitOutputContains("Ctrl-C to quit")
+}
+
+func TestTinyTerminalClamped(t *testing.T) {
+	h := start(t, func(o *Options) {
+		ft := o.Term.(*fakeTerm)
+		ft.cols, ft.rows = 1, 0
+	})
+	c := h.d.accept(t)
+	if c.hello.Attach.Cols != minAttachSize || c.hello.Attach.Rows != minAttachSize {
+		t.Fatalf("hello size = %dx%d, want %dx%d", c.hello.Attach.Cols, c.hello.Attach.Rows, minAttachSize, minAttachSize)
+	}
+	c.send(t, frameFor(nil, mkState(2, 2, "x"), 1))
+	next[*wire.Ack](t, c)
+	h.term.setSize(1, 1)
+	rs := next[*wire.Resize](t, c)
+	if rs.Cols != minAttachSize || rs.Rows != minAttachSize {
+		t.Fatalf("resize = %dx%d, want %dx%d", rs.Cols, rs.Rows, minAttachSize, minAttachSize)
+	}
+}
+
+func TestDisconnectResetsInputModes(t *testing.T) {
+	h := start(t, nil)
+	c := h.d.accept(t)
+	s := mkState(40, 10, "tui")
+	s.Modes = wire.Modes{Private: []int{1000, 1006}}
+	c.send(t, frameFor(nil, s, 1))
+	next[*wire.Ack](t, c)
+	h.waitOutputContains("\x1b[?1000h")
+
+	h.block(c)
+	h.waitOutputContains("\x1b[?1000l")
+	h.waitOutputContains("\x1b[?1006l")
+}
