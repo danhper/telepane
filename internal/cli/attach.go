@@ -93,15 +93,16 @@ func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollbac
 	}
 	t, err := viewer.OSTerminal(in, out)
 	if err != nil {
-		return errors.New("attach needs an interactive terminal: stdin is not a terminal")
+		return fmt.Errorf("attach needs an interactive terminal: %w", err)
 	}
 	if c, ok := t.(io.Closer); ok {
 		defer c.Close()
 	}
 
-	// Not SIGINT: Ctrl-C must reach the remote program as a byte,
-	// which raw mode ensures.
-	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGHUP)
+	// Raw mode clears ISIG, so keyboard Ctrl-C arrives as byte 0x03 and still
+	// reaches the remote program. Trapping SIGINT here only handles external
+	// signals (such as kill -INT) so the terminal is restored on exit.
+	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
 	hostname, _ := os.Hostname()

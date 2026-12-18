@@ -19,6 +19,10 @@ const (
 	wrapOff = "\x1b[?7l"
 	// clearScrollback is ED 3.
 	clearScrollback = "\x1b[3J"
+	// titlePush and titlePop save and restore the terminal's window title on
+	// terminals that implement the XTWINOPS title stack.
+	titlePush = "\x1b[22;2t"
+	titlePop  = "\x1b[23;2t"
 )
 
 // Painter draws States onto a terminal by writing escape sequences to w. It
@@ -59,17 +63,19 @@ type Painter struct {
 	vis          int
 	shape        int
 
-	modes    [len(mirroredModes)]bool
-	keyMode  int
-	keypad   bool
-	title    string
-	notice   string
-	noticeOn string // overlay currently on screen
+	mirrorModes bool
+	modes       [len(mirroredModes)]bool
+	keyMode     int
+	keypad      bool
+	title       string
+	titlePushed bool
+	notice      string
+	noticeOn    string // overlay currently on screen
 }
 
 // NewPainter returns a Painter for a local terminal of cols x rows.
 func NewPainter(w io.Writer, cols, rows int) *Painter {
-	p := &Painter{w: w, vis: -1}
+	p := &Painter{w: w, vis: -1, mirrorModes: true}
 	p.setSize(cols, rows)
 	return p
 }
@@ -113,6 +119,39 @@ func (p *Painter) ClearSaves(on bool) { p.clearSaves = on }
 // SetAlt selects the screen the next Paint draws on: the terminal's alternate
 // screen, or its main screen, which is the one with scrollback.
 func (p *Painter) SetAlt(alt bool) { p.wantAlt = alt }
+
+// SetMirrorModes controls whether Paint mirrors the remote pane's input modes
+// (mouse tracking, bracketed paste, extended keys, keypad) onto the local
+// terminal. Turning it off lets a read-only viewer keep local mouse selection
+// and scrolling working.
+func (p *Painter) SetMirrorModes(on bool) { p.mirrorModes = on }
+
+// ResetInputModes turns off every mirrored input mode currently enabled on the
+// local terminal. It writes nothing when all modes are already off.
+func (p *Painter) ResetInputModes() error {
+	b := append(p.buf[:0], syncOn...)
+	start := len(b)
+	for i, n := range mirroredModes {
+		if p.modes[i] {
+			b = appendDec(b, n, false)
+			p.modes[i] = false
+		}
+	}
+	if p.keyMode != 0 {
+		b = append(b, "\x1b[>4;0m"...)
+		p.keyMode = 0
+	}
+	if p.keypad {
+		b = append(b, "\x1b>"...)
+		p.keypad = false
+	}
+	if len(b) == start {
+		p.buf = b[:0]
+		return nil
+	}
+	p.buf = append(b, syncOff...)
+	return p.flush()
+}
 
 // Scrollback queues rows for the terminal's scrollback: the next Paint
 // appends them, oldest first, before it draws. With clear, the scrollback the
@@ -190,6 +229,10 @@ func (p *Painter) Paint(s *State) error {
 	b = p.appendScreen(b)
 	b = p.appendModes(b, s)
 	if t := sanitize(s.Title); t != p.title {
+		if !p.titlePushed {
+			b = append(b, titlePush...)
+			p.titlePushed = true
+		}
 		b = append(b, "\x1b]2;"...)
 		b = append(b, t...)
 		b = append(b, "\x1b\\"...)
@@ -309,26 +352,33 @@ func cropOffset(cursorY, remoteRows, localRows int) int {
 }
 
 func (p *Painter) appendModes(b []byte, s *State) []byte {
-	on := wantedModes(s.Modes)
+	var on [len(mirroredModes)]bool
+	var k int
+	var keypad bool
+	if p.mirrorModes {
+		on = wantedModes(s.Modes)
+		k = normalKeyMode(s.Modes.KeyMode)
+		keypad = s.Modes.Keypad
+	}
 	for i, n := range mirroredModes {
 		if on[i] != p.modes[i] {
 			b = appendDec(b, n, on[i])
 			p.modes[i] = on[i]
 		}
 	}
-	if k := normalKeyMode(s.Modes.KeyMode); k != p.keyMode {
+	if k != p.keyMode {
 		b = append(b, "\x1b[>4;"...)
 		b = strconv.AppendInt(b, int64(k), 10)
 		b = append(b, 'm')
 		p.keyMode = k
 	}
-	if s.Modes.Keypad != p.keypad {
-		if s.Modes.Keypad {
+	if keypad != p.keypad {
+		if keypad {
 			b = append(b, "\x1b="...)
 		} else {
 			b = append(b, "\x1b>"...)
 		}
-		p.keypad = s.Modes.Keypad
+		p.keypad = keypad
 	}
 	return b
 }
@@ -468,10 +518,10 @@ func (p *Painter) flush() error {
 	return err
 }
 
-// Stop undoes everything Start and Paint set and leaves the alternate screen.
-// It is safe without a prior Paint and safe to call twice. The window title is
-// left as the last Paint set it, since a terminal cannot be asked for the old
-// one. Rows queued for the scrollback and not painted yet are dropped.
+// Stop undoes everything Start and Paint set, restores the window title if
+// Paint changed it, and leaves the alternate screen. It is safe without a
+// prior Paint and safe to call twice. Rows queued for the scrollback and not
+// painted yet are dropped.
 func (p *Painter) Stop() error {
 	if !p.started {
 		return nil
@@ -505,6 +555,11 @@ func (p *Painter) Stop() error {
 			b = appendRow(b, p.painted[0])
 			b = append(b, resetSGR+closeLink...)
 		}
+	}
+	if p.titlePushed {
+		b = append(b, titlePop...)
+		p.titlePushed = false
+		p.title = ""
 	}
 	b = append(b, "\x1b[?25h\x1b[?7h"...)
 	// last is the lowest row of the main screen that is in use, when known.

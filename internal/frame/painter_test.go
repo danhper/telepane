@@ -273,13 +273,62 @@ func TestTitle(t *testing.T) {
 	s := blank(20, 3)
 	s.Title = "a\x1bb\x07c"
 	_ = p.Paint(s)
-	if !strings.Contains(rec.all(), "\x1b]2;abc\x1b\\") {
-		t.Fatalf("title not set: %q", rec.all())
+	out := rec.all()
+	if !strings.Contains(out, "\x1b[22;2t\x1b]2;abc\x1b\\") {
+		t.Fatalf("title not pushed and set: %q", out)
 	}
 	rec.reset()
 	_ = p.Paint(s)
 	if len(rec.writes) != 0 {
 		t.Fatal("unchanged title rewritten")
+	}
+	// Changing title again does not push a second time.
+	s2 := s.Clone()
+	s2.Title = "next"
+	_ = p.Paint(s2)
+	if strings.Contains(rec.all(), "\x1b[22;2t") {
+		t.Fatalf("title pushed twice: %q", rec.all())
+	}
+	rec.reset()
+	_ = p.Stop()
+	if !strings.Contains(rec.all(), "\x1b[23;2t") {
+		t.Fatalf("Stop did not restore title: %q", rec.all())
+	}
+}
+
+func TestSetMirrorModesAndReset(t *testing.T) {
+	p, rec := newTestPainter(20, 3)
+	p.SetMirrorModes(false)
+	s := blank(20, 3)
+	s.Modes = wire.Modes{Private: []int{1, 1000, 1006, 2004}, KeyMode: 2, Keypad: true}
+	_ = p.Paint(s)
+	out := rec.all()
+	for _, bad := range []string{"\x1b[?1h", "\x1b[?1000h", "\x1b[?1006h", "\x1b[?2004h", "\x1b[>4;2m", "\x1b="} {
+		if strings.Contains(out, bad) {
+			t.Errorf("mirrorModes=false emitted %q in %q", bad, out)
+		}
+	}
+
+	p.SetMirrorModes(true)
+	rec.reset()
+	_ = p.Paint(s)
+	if !strings.Contains(rec.all(), "\x1b[?1000h") || !strings.Contains(rec.all(), "\x1b[>4;2m") {
+		t.Fatalf("mirrorModes=true did not enable modes: %q", rec.all())
+	}
+
+	rec.reset()
+	if err := p.ResetInputModes(); err != nil {
+		t.Fatal(err)
+	}
+	out = rec.all()
+	for _, want := range []string{"\x1b[?1l", "\x1b[?1000l", "\x1b[?1006l", "\x1b[?2004l", "\x1b[>4;0m", "\x1b>"} {
+		if strings.Count(out, want) != 1 {
+			t.Errorf("ResetInputModes missing %q in %q", want, out)
+		}
+	}
+	rec.reset()
+	if err := p.ResetInputModes(); err != nil || len(rec.writes) != 0 {
+		t.Fatalf("second ResetInputModes wrote %q (err=%v)", rec.all(), err)
 	}
 }
 
