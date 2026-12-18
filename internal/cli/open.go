@@ -46,7 +46,7 @@ the focus alone.`,
 				return err
 			}
 			if !ok {
-				return runAttach(cmd, args[0], addr, false, -1)
+				return runAttach(cmd, args[0], addr, false, -1, "")
 			}
 			win, err := openWindow(cmd.Context(), local, args[0], addr, name, !printOnly)
 			if err != nil {

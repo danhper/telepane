@@ -37,6 +37,8 @@ type ManagerOptions struct {
 	Dial    DialFunc
 	// Refresh is how often the peer list is re-read; default 30 s.
 	Refresh time.Duration
+	// Logger receives warnings and debug diagnostics; nil uses slog.Default().
+	Logger *slog.Logger
 }
 
 // Manager keeps one Subscriber per peer.
@@ -64,6 +66,9 @@ func NewManager(o ManagerOptions) *Manager {
 	}
 	if o.Refresh <= 0 {
 		o.Refresh = 30 * time.Second
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
 	}
 	m := &Manager{o: o, subs: map[string]*running{}}
 	if o.Network != nil {
@@ -130,12 +135,12 @@ func (m *Manager) desired(ctx context.Context) (map[string][]string, bool) {
 	if m.o.Discover && m.o.Network != nil {
 		me, err := m.o.Network.Self(ctx)
 		if err != nil {
-			slog.Warn("fleet: peer discovery failed", "err", err)
+			m.o.Logger.Warn("fleet: peer discovery failed", "err", err)
 			return nil, false
 		}
 		peers, err := m.o.Network.Peers(ctx)
 		if err != nil {
-			slog.Warn("fleet: peer discovery failed", "err", err)
+			m.o.Logger.Warn("fleet: peer discovery failed", "err", err)
 			return nil, false
 		}
 		for _, p := range tailnet.Dialable(me, peers, m.o.AllowTags...) {
@@ -163,7 +168,7 @@ func (m *Manager) desired(ctx context.Context) (map[string][]string, bool) {
 	}
 	for name := range want {
 		if err := checkName("host", name); err != nil {
-			slog.Warn("fleet: ignoring peer", "err", err)
+			m.o.Logger.Warn("fleet: ignoring peer", "err", err)
 			delete(want, name)
 		}
 	}
@@ -186,7 +191,7 @@ func (m *Manager) refresh(ctx context.Context) {
 		delete(m.subs, name)
 		if _, readded := want[name]; !readded {
 			if err := m.o.Cache.RemoveHost(name); err != nil {
-				slog.Warn("fleet: cannot remove host", "host", name, "err", err)
+				m.o.Logger.Warn("fleet: cannot remove host", "host", name, "err", err)
 			}
 		}
 	}
@@ -198,7 +203,7 @@ func (m *Manager) refresh(ctx context.Context) {
 				continue
 			}
 			if err := m.o.Cache.RemoveHost(h.Host); err != nil {
-				slog.Warn("fleet: cannot remove host", "host", h.Host, "err", err)
+				m.o.Logger.Warn("fleet: cannot remove host", "host", h.Host, "err", err)
 			}
 		}
 	}
@@ -209,7 +214,7 @@ func (m *Manager) refresh(ctx context.Context) {
 		sctx, cancel := context.WithCancel(ctx)
 		so := SubscriberOptions{
 			Host: name, Addr: addrs[0], Addrs: addrs, Self: m.o.Self, Version: m.o.Version,
-			Cache: m.o.Cache, Dial: m.o.Dial,
+			Cache: m.o.Cache, Dial: m.o.Dial, Logger: m.o.Logger,
 		}
 		if m.who != nil {
 			so.Authorize = m.authorize

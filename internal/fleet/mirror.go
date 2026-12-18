@@ -28,6 +28,7 @@ const (
 type mirrorWatcher struct {
 	m      config.Mirror
 	rescan time.Duration
+	log    *slog.Logger
 	emit   func(*wire.StateFile)
 
 	w       *fsnotify.Watcher
@@ -42,9 +43,12 @@ type fileState struct {
 	data []byte
 }
 
-func newMirrorWatcher(m config.Mirror, rescan time.Duration, emit func(*wire.StateFile)) *mirrorWatcher {
+func newMirrorWatcher(m config.Mirror, rescan time.Duration, log *slog.Logger, emit func(*wire.StateFile)) *mirrorWatcher {
+	if log == nil {
+		log = slog.Default()
+	}
 	return &mirrorWatcher{
-		m: m, rescan: rescan, emit: emit,
+		m: m, rescan: rescan, log: log, emit: emit,
 		watched: map[string]bool{},
 		known:   map[string]fileState{},
 		pending: map[string]time.Time{},
@@ -54,7 +58,7 @@ func newMirrorWatcher(m config.Mirror, rescan time.Duration, emit func(*wire.Sta
 func (mw *mirrorWatcher) run(ctx context.Context) {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
-		slog.Warn("fleet: cannot watch mirror, rescanning only", "mirror", mw.m.Name, "err", err)
+		mw.log.Warn("fleet: cannot watch mirror, rescanning only", "mirror", mw.m.Name, "err", err)
 	} else {
 		mw.w = w
 		defer func() { _ = w.Close() }()
@@ -94,7 +98,7 @@ func (mw *mirrorWatcher) run(ctx context.Context) {
 				errs = nil
 				continue
 			}
-			slog.Debug("fleet: mirror watcher error", "mirror", mw.m.Name, "err", err)
+			mw.log.Debug("fleet: mirror watcher error", "mirror", mw.m.Name, "err", err)
 			mw.scan() // events may have been lost
 		case <-rescan.C:
 			mw.scan()

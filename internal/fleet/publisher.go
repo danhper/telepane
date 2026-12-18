@@ -36,6 +36,8 @@ type PublisherOptions struct {
 	Mirrors []config.Mirror
 	// Interval is the inventory poll interval; default 1 s.
 	Interval time.Duration
+	// Logger receives warnings and debug diagnostics; nil uses slog.Default().
+	Logger *slog.Logger
 }
 
 type fileKey struct{ channel, path string }
@@ -75,6 +77,9 @@ func NewPublisher(o PublisherOptions) *Publisher {
 	if o.Interval <= 0 {
 		o.Interval = time.Second
 	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
 	return &Publisher{
 		o:           o,
 		rescan:      3 * time.Second,
@@ -100,7 +105,7 @@ func (p *Publisher) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for _, m := range p.o.Mirrors {
-		w := newMirrorWatcher(m, p.rescan, p.publishFile)
+		w := newMirrorWatcher(m, p.rescan, p.o.Logger, p.publishFile)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -138,7 +143,7 @@ func (p *Publisher) poll(ctx context.Context) {
 		p.mu.Lock()
 		if msg := err.Error(); msg != p.pollErr {
 			p.pollErr = msg
-			slog.Warn("fleet: listing tmux panes failed", "err", err)
+			p.o.Logger.Warn("fleet: listing tmux panes failed", "err", err)
 		}
 		p.mu.Unlock()
 		return
