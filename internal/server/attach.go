@@ -125,7 +125,6 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 	if err != nil {
 		return reject(err, "cannot attach to the tmux session: "+err.Error())
 	}
-	defer func() { _ = ctl.Close() }()
 
 	pins := o.Pins
 	if pins == nil {
@@ -139,6 +138,7 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 
 	ack.Scrollback = p.Scrollback > 0
 	if err := wire.Accept(conn, hello, ack); err != nil {
+		_ = ctl.Close()
 		return err
 	}
 
@@ -146,6 +146,8 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 		ctx:       ctx,
 		conn:      conn,
 		ctl:       ctl,
+		sessionID: sessionID,
+		started:   time.Now(),
 		o:         o,
 		log:       log.With("pane", p.Pane),
 		pane:      p.Pane,
@@ -166,6 +168,7 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 		silence:   silenceTimeout,
 		tmuxTO:    tmuxTimeout,
 	}
+	defer func() { _ = s.ctl.Close() }()
 	if p.Scrollback > 0 {
 		s.sb = newScrollback(p.Scrollback)
 		defer s.sb.close()
@@ -174,8 +177,6 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 	s.timer.Stop()
 	s.outputCh = ctl.Output(p.Pane)
 	s.signals = ctl.Signals(p.Pane)
-	s.lastRecv.Store(time.Now().UnixNano())
-	defer close(s.stop)
 
 	if !s.readOnly {
 		s.hold = pins.Hold(p.Pane)
@@ -184,7 +185,17 @@ func ServeAttach(ctx context.Context, conn *wire.Conn, hello *wire.Hello, o Atta
 		defer s.hold.Release()
 	}
 
-	go s.readLoop()
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		s.readLoop()
+	}()
+	defer func() {
+		close(s.stop)
+		if s.conn.CancelRead() {
+			<-readDone
+		}
+	}()
 	if s.hold != nil {
 		s.pinned(s.hold.Acquire(ctx, p.Cols, p.Rows))
 	}
@@ -199,13 +210,15 @@ func (e *endSession) Error() string { return "session ended: " + e.text }
 // session is the state of one attach session. Everything except the fields in
 // the first block is owned by the goroutine that runs the frame loop.
 type session struct {
-	ctx      context.Context
-	conn     *wire.Conn
-	ctl      *tmuxctl.Control
-	o        AttachOptions
-	log      *slog.Logger
-	pane     string
-	readOnly bool
+	ctx       context.Context
+	conn      *wire.Conn
+	ctl       *tmuxctl.Control
+	sessionID string
+	started   time.Time
+	o         AttachOptions
+	log       *slog.Logger
+	pane      string
+	readOnly  bool
 
 	settle, fallback, syncRetry, syncMax, silence, tmuxTO time.Duration
 
@@ -223,8 +236,9 @@ type session struct {
 	sizeWake chan struct{}
 	ackWake  chan struct{}
 	readErr  chan error
+	sentMax  atomic.Uint64 // highest frame id written by the frame loop
 	ackMax   atomic.Uint64
-	lastRecv atomic.Int64 // unix nanoseconds
+	lastRecv atomic.Int64 // monotonic nanoseconds since started
 
 	// Frame loop state.
 	pacer      *pacer
@@ -276,7 +290,7 @@ func (s *session) readLoop() {
 			fail(err)
 			return
 		}
-		s.lastRecv.Store(time.Now().UnixNano())
+		s.lastRecv.Store(int64(time.Since(s.started)))
 		select {
 		case <-s.stop:
 			return
@@ -305,6 +319,10 @@ func (s *session) readLoop() {
 			s.mu.Unlock()
 			wake(s.sizeWake)
 		case *wire.Ack:
+			sent := s.sentMax.Load()
+			if m.Frame == 0 || m.Frame > sent {
+				continue
+			}
 			for {
 				cur := s.ackMax.Load()
 				if m.Frame <= cur || s.ackMax.CompareAndSwap(cur, m.Frame) {
@@ -379,7 +397,7 @@ func (s *session) run() error {
 		case sig := <-s.signals:
 			err = s.forwardSignal(sig)
 		case ev := <-s.ctl.Events():
-			if ev.Name == "layout-change" {
+			if ev.Name == "layout-change" || ev.Name == "window-close" || ev.Name == "session-window-changed" {
 				s.trigger()
 			}
 		case <-s.inWake:
@@ -399,7 +417,7 @@ func (s *session) run() error {
 		case <-fallback.C:
 			s.trigger()
 		case <-silent.C:
-			if idle := time.Since(time.Unix(0, s.lastRecv.Load())); idle > s.silence {
+			if idle := time.Since(s.started) - time.Duration(s.lastRecv.Load()); idle > s.silence {
 				return fmt.Errorf("attach: nothing received from the viewer for %v", idle.Round(time.Second))
 			}
 		case <-s.timerC:
@@ -471,6 +489,26 @@ func (s *session) controlGone() error {
 	return &endSession{"session closed"}
 }
 
+// reattachControl moves the session's control client to newSession after the
+// pane moved across tmux sessions, so %output, bells and OSC 52 continue.
+func (s *session) reattachControl(newSession string) bool {
+	ctx, cancel := context.WithTimeout(s.ctx, 2*s.tmuxTO)
+	defer cancel()
+	ctl, err := tmuxctl.Attach(ctx, s.o.Target, newSession)
+	if err != nil {
+		s.log.Warn("reattach after pane session move failed", "from", s.sessionID, "to", newSession, "err", err)
+		return false
+	}
+	old := s.ctl
+	s.ctl = ctl
+	s.sessionID = newSession
+	s.outputCh = ctl.Output(s.pane)
+	s.signals = ctl.Signals(s.pane)
+	_ = old.Close()
+	s.log.Info("reattached control client after pane moved session", "session", newSession)
+	return true
+}
+
 func (s *session) tmuxCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(s.ctx, s.tmuxTO)
 }
@@ -505,7 +543,7 @@ func (s *session) unschedule() {
 }
 
 func (s *session) absorbAck() {
-	acked, now := s.ackMax.Load(), time.Now()
+	acked, now := min(s.ackMax.Load(), s.nextID), time.Now()
 	// The reference is read first: the frame being acknowledged must not be
 	// measured against itself.
 	ref := s.pacer.ref()
@@ -566,6 +604,9 @@ func (s *session) attempt() error {
 	if snap.Dead {
 		return &endSession{"pane closed"}
 	}
+	if snap.SessionID != "" && snap.SessionID != s.sessionID {
+		s.reattachControl(snap.SessionID)
+	}
 	if snap.Sync {
 		if s.syncSince.IsZero() {
 			s.syncSince = now
@@ -599,6 +640,7 @@ func (s *session) attempt() error {
 		f.ID = s.nextID
 		f.InputSeq = seq
 		f.History, f.HistoryReset = hist.lines, hist.reset
+		s.sentMax.Store(f.ID)
 		before := s.conn.Written()
 		if err := s.conn.Write(&f); err != nil {
 			return fmt.Errorf("attach: send frame: %w", err)

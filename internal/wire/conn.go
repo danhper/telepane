@@ -29,9 +29,10 @@ var ErrTooLarge = errors.New("wire: message too large")
 type Conn struct {
 	raw io.ReadWriter
 
-	// writeTimeout bounds each Write when the stream supports write
-	// deadlines; zero means unbounded.
+	// writeTimeout and readTimeout bound each Write and Read when the stream
+	// supports deadlines; zero means unbounded.
 	writeTimeout atomic.Int64
+	readTimeout  atomic.Int64
 	closed       atomic.Bool
 
 	// written counts the bytes handed to the stream, after compression.
@@ -80,6 +81,11 @@ type deadliner interface {
 	SetWriteDeadline(t time.Time) error
 }
 
+// readDeadliner is implemented by streams, such as net.Conn, that can bound reads.
+type readDeadliner interface {
+	SetReadDeadline(t time.Time) error
+}
+
 // SetWriteTimeout bounds every later Write to d, when the underlying stream
 // supports write deadlines (a net.Conn does). A peer that stops reading would
 // otherwise block Write forever once the socket buffer fills. A Write that
@@ -87,6 +93,30 @@ type deadliner interface {
 // is then failed: every later Write returns the same error. Zero removes the
 // bound.
 func (c *Conn) SetWriteTimeout(d time.Duration) { c.writeTimeout.Store(int64(d)) }
+
+// SetReadTimeout bounds every later Read to d, when the underlying stream
+// supports read deadlines. Zero removes the bound.
+func (c *Conn) SetReadTimeout(d time.Duration) { c.readTimeout.Store(int64(d)) }
+
+// CancelRead interrupts a blocked Read by expiring the stream's read deadline,
+// reporting whether the underlying stream supports read deadlines.
+func (c *Conn) CancelRead() bool {
+	if dl, ok := c.raw.(readDeadliner); ok {
+		_ = dl.SetReadDeadline(time.Unix(1, 0))
+		return true
+	}
+	return false
+}
+
+// CancelWrite interrupts a blocked Write by expiring the stream's write
+// deadline, reporting whether the underlying stream supports write deadlines.
+func (c *Conn) CancelWrite() bool {
+	if dl, ok := c.raw.(deadliner); ok {
+		_ = dl.SetWriteDeadline(time.Unix(1, 0))
+		return true
+	}
+	return false
+}
 
 // Write sends one message and flushes it.
 func (c *Conn) Write(m Message) error {
@@ -152,6 +182,11 @@ func (c *Conn) send(hdr, payload []byte) error {
 // Read returns the next message. Messages of unknown type are skipped.
 func (c *Conn) Read() (Message, error) {
 	for {
+		if d := time.Duration(c.readTimeout.Load()); d > 0 {
+			if dl, ok := c.raw.(readDeadliner); ok {
+				_ = dl.SetReadDeadline(time.Now().Add(d))
+			}
+		}
 		t, err := c.br.ReadByte()
 		if err != nil {
 			return nil, err

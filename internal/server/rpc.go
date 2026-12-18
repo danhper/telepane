@@ -9,9 +9,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/danhper/telepane/internal/wire"
 )
+
+// rpcIdleTimeout drops an RPC connection that sends nothing for this long, so
+// idle callers cannot hold connection slots or partial image uploads forever.
+var rpcIdleTimeout = time.Minute
 
 // defaultSession is where new windows go when the tmux server has no session.
 const defaultSession = "telepane"
@@ -21,6 +26,7 @@ var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // serveRPC answers requests until the connection ends. Requests are handled
 // one at a time, in order.
 func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
+	c.SetReadTimeout(rpcIdleTimeout)
 	var up imageUpload
 	defer s.release(&up)
 	for {
