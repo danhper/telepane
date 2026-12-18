@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +22,10 @@ type ManagerOptions struct {
 	// AllowLogins are the tailnet logins, besides this host's own user, whose
 	// nodes a dialled peer may belong to. Empty means only this user's.
 	AllowLogins []string
-	Discover    bool
+	// AllowTags are Tailscale ACL tags (such as "tag:dev") accepted for
+	// discovery and peer authorization.
+	AllowTags []string
+	Discover  bool
 	// Hosts lists extra peers as "name" or "name:port".
 	Hosts []string
 	// Port is the default port for discovered and port-less hosts; default
@@ -48,7 +52,7 @@ type Manager struct {
 }
 
 type running struct {
-	addr   string
+	addrs  []string
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -79,7 +83,7 @@ func (m *Manager) authorize(ctx context.Context, remote net.Addr) error {
 	if err != nil {
 		return err
 	}
-	return tailnet.Authorize(ctx, m.who, self, remote, m.o.AllowLogins)
+	return tailnet.Authorize(ctx, m.who, self, remote, m.o.AllowLogins, m.o.AllowTags)
 }
 
 func isLoopbackAddr(a net.Addr) bool {
@@ -116,11 +120,13 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 }
 
-// desired computes the peers to subscribe to, by name. ok is false when the
-// discovery failed and the current set should be kept.
-func (m *Manager) desired(ctx context.Context) (map[string]string, bool) {
-	want := map[string]string{}
+// desired computes the peers to subscribe to, by name, with candidate
+// host:port addresses (IPv4 first). ok is false when the discovery failed and
+// the current set should be kept.
+func (m *Manager) desired(ctx context.Context) (map[string][]string, bool) {
+	want := map[string][]string{}
 	self := m.o.Self
+	portStr := strconv.Itoa(m.o.Port)
 	if m.o.Discover && m.o.Network != nil {
 		me, err := m.o.Network.Self(ctx)
 		if err != nil {
@@ -132,11 +138,15 @@ func (m *Manager) desired(ctx context.Context) (map[string]string, bool) {
 			slog.Warn("fleet: peer discovery failed", "err", err)
 			return nil, false
 		}
-		for _, p := range tailnet.Dialable(me, peers) {
+		for _, p := range tailnet.Dialable(me, peers, m.o.AllowTags...) {
 			if len(p.Addrs) == 0 || p.Name == self || p.Name == me.Name {
 				continue
 			}
-			want[p.Name] = net.JoinHostPort(p.Addrs[0].String(), strconv.Itoa(m.o.Port))
+			addrs := make([]string, 0, len(p.Addrs))
+			for _, a := range p.Addrs {
+				addrs = append(addrs, net.JoinHostPort(a.String(), portStr))
+			}
+			want[p.Name] = addrs
 		}
 	}
 	for _, h := range m.o.Hosts {
@@ -144,12 +154,12 @@ func (m *Manager) desired(ctx context.Context) (map[string]string, bool) {
 		if host, _, err := net.SplitHostPort(h); err == nil {
 			name, addr = host, h
 		} else {
-			addr = net.JoinHostPort(strings.Trim(h, "[]"), strconv.Itoa(m.o.Port))
+			addr = net.JoinHostPort(strings.Trim(h, "[]"), portStr)
 		}
 		if name == "" || name == self {
 			continue
 		}
-		want[name] = addr
+		want[name] = []string{addr}
 	}
 	for name := range want {
 		if err := checkName("host", name); err != nil {
@@ -168,7 +178,7 @@ func (m *Manager) refresh(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for name, r := range m.subs {
-		if addr, keep := want[name]; keep && addr == r.addr {
+		if addrs, keep := want[name]; keep && slices.Equal(addrs, r.addrs) {
 			continue
 		}
 		r.cancel()
@@ -192,20 +202,20 @@ func (m *Manager) refresh(ctx context.Context) {
 			}
 		}
 	}
-	for name, addr := range want {
+	for name, addrs := range want {
 		if _, have := m.subs[name]; have {
 			continue
 		}
 		sctx, cancel := context.WithCancel(ctx)
 		so := SubscriberOptions{
-			Host: name, Addr: addr, Self: m.o.Self, Version: m.o.Version,
+			Host: name, Addr: addrs[0], Addrs: addrs, Self: m.o.Self, Version: m.o.Version,
 			Cache: m.o.Cache, Dial: m.o.Dial,
 		}
 		if m.who != nil {
 			so.Authorize = m.authorize
 		}
 		sub := NewSubscriber(so)
-		r := &running{addr: addr, cancel: cancel, done: make(chan struct{})}
+		r := &running{addrs: addrs, cancel: cancel, done: make(chan struct{})}
 		go func() {
 			defer close(r.done)
 			_ = sub.Run(sctx)

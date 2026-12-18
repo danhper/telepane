@@ -21,6 +21,8 @@ const peerStepTimeout = 3 * time.Second
 // PeersOptions configures the peers check.
 type PeersOptions struct {
 	Network tailnet.Network
+	// AllowTags lists Tailscale ACL tags included alongside user-owned peers.
+	AllowTags []string
 	// Port is the daemon port on the peers.
 	Port int
 	// Dial opens the TCP connection; default is a plain net.Dialer.
@@ -50,7 +52,7 @@ func Peers(o PeersOptions) func(ctx context.Context) []Result {
 		if err == nil {
 			var peers []tailnet.Peer
 			if peers, err = o.Network.Peers(ctx); err == nil {
-				return probePeers(ctx, o, name, onlineWithAddr(tailnet.Dialable(self, peers)))
+				return probePeers(ctx, o, name, onlineWithAddr(tailnet.Dialable(self, peers, o.AllowTags...)))
 			}
 		}
 		return []Result{{name, Warn, "cannot list peers: " + err.Error(), "fix the tailscale check first"}}
@@ -89,10 +91,20 @@ func probePeers(ctx context.Context, o PeersOptions, name string, peers []tailne
 
 func probePeer(ctx context.Context, o PeersOptions, name string, p tailnet.Peer) Result {
 	port := strconv.Itoa(o.Port)
-	addr := net.JoinHostPort(p.Addrs[0].String(), port)
-	dctx, cancel := context.WithTimeout(ctx, o.Timeout)
-	nc, err := o.Dial(dctx, addr)
-	cancel()
+	var nc net.Conn
+	var err error
+	for _, ip := range p.Addrs {
+		addr := net.JoinHostPort(ip.String(), port)
+		dctx, cancel := context.WithTimeout(ctx, o.Timeout)
+		nc, err = o.Dial(dctx, addr)
+		cancel()
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, syscall.ECONNREFUSED):

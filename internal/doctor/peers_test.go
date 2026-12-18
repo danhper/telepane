@@ -118,6 +118,31 @@ func TestPeersOutcomes(t *testing.T) {
 	}
 }
 
+func TestPeersFallbackToSecondAddr(t *testing.T) {
+	good := serve(t, "v9", "")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := ln.Addr().String()
+	ln.Close()
+
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
+		host, _, _ := net.SplitHostPort(addr)
+		var d net.Dialer
+		if host == "100.64.0.2" {
+			return d.DialContext(ctx, "tcp", refused)
+		}
+		return d.DialContext(ctx, "tcp", good)
+	}
+	p := tsPeer("dual", "100.64.0.2", "linux", true)
+	p.Addrs = append(p.Addrs, netip.MustParseAddr("fd7a:115c:a1e0::2"))
+	res := Peers(PeersOptions{Network: peersNet(p), Port: 29808, Dial: dial, Timeout: 100 * time.Millisecond})(t.Context())
+	if len(res) != 1 || res[0].Level != OK || !strings.Contains(res[0].Message, "dual answers") {
+		t.Fatalf("fallback result = %+v, want OK", res)
+	}
+}
+
 func TestPeersNothingToCheck(t *testing.T) {
 	n := peersNet(tsPeer("phone", "100.64.0.6", "android", true), tsPeer("sleeping", "100.64.0.7", "linux", false))
 	res := Peers(PeersOptions{Network: n, Port: 1, Dial: func(context.Context, string) (net.Conn, error) {

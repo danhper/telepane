@@ -54,15 +54,26 @@ func execRunner(ctx context.Context, name string, args ...string) ([]byte, error
 	return stdout.Bytes(), nil
 }
 
+type statusCall struct {
+	done  chan struct{}
+	self  Peer
+	peers []Peer
+	err   error
+	// cancelled reports that the leader's context ended before status finished,
+	// so waiting callers should start a fresh attempt rather than reuse err.
+	cancelled bool
+}
+
 type cli struct {
 	binary string
 	run    runner
 	now    func() time.Time
 
-	mu      sync.Mutex
-	fetched time.Time
-	self    Peer
-	peers   []Peer
+	mu       sync.Mutex
+	fetched  time.Time
+	self     Peer
+	peers    []Peer
+	inFlight *statusCall
 }
 
 // NewCLI returns a Network that runs `<binary> status --json` and
@@ -99,6 +110,7 @@ func (n *nodeJSON) peer() Peer {
 		OS:      n.OS,
 		Online:  n.Online,
 		Tagged:  len(n.Tags) > 0,
+		Tags:    append([]string(nil), n.Tags...),
 	}
 	if !p.Tagged {
 		p.UserID = n.UserID
@@ -123,11 +135,45 @@ func shortName(dns, host string) string {
 }
 
 func (c *cli) status(ctx context.Context) (Peer, []Peer, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.fetched.IsZero() && c.now().Sub(c.fetched) < statusTTL {
-		return c.self, c.peers, nil
+	for {
+		c.mu.Lock()
+		if !c.fetched.IsZero() && c.now().Sub(c.fetched) < statusTTL {
+			self, peers := c.self, c.peers
+			c.mu.Unlock()
+			return self, peers, nil
+		}
+		if call := c.inFlight; call != nil {
+			c.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.cancelled {
+					continue
+				}
+				return call.self, call.peers, call.err
+			case <-ctx.Done():
+				return Peer{}, nil, ctx.Err()
+			}
+		}
+		call := &statusCall{done: make(chan struct{})}
+		c.inFlight = call
+		c.mu.Unlock()
+
+		self, peers, err := c.fetchStatus(ctx)
+		call.self, call.peers, call.err = self, peers, err
+		call.cancelled = err != nil && ctx.Err() != nil
+
+		c.mu.Lock()
+		if err == nil {
+			c.self, c.peers, c.fetched = self, peers, c.now()
+		}
+		c.inFlight = nil
+		c.mu.Unlock()
+		close(call.done)
+		return self, peers, err
 	}
+}
+
+func (c *cli) fetchStatus(ctx context.Context) (Peer, []Peer, error) {
 	if c.binary == "" {
 		return Peer{}, nil, fmt.Errorf("%w: no tailscale binary found", ErrUnavailable)
 	}
@@ -156,7 +202,6 @@ func (c *cli) status(ctx context.Context) (Peer, []Peer, error) {
 		}
 	}
 	sort.Slice(peers, func(i, j int) bool { return peers[i].Name < peers[j].Name })
-	c.self, c.peers, c.fetched = self, peers, c.now()
 	return self, peers, nil
 }
 
@@ -205,7 +250,11 @@ func (c *cli) WhoIs(ctx context.Context, remote netip.AddrPort) (Identity, error
 	if w.Node == nil {
 		return Identity{}, fmt.Errorf("tailnet: whois %s: no node in answer", remote.Addr())
 	}
-	id := Identity{Node: shortName(w.Node.Name, w.Node.ComputedName), Tagged: len(w.Node.Tags) > 0}
+	id := Identity{
+		Node:   shortName(w.Node.Name, w.Node.ComputedName),
+		Tagged: len(w.Node.Tags) > 0,
+		Tags:   append([]string(nil), w.Node.Tags...),
+	}
 	if !id.Tagged {
 		id.UserID = w.Node.User
 		if w.UserProfile != nil {

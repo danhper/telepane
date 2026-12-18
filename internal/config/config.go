@@ -58,6 +58,9 @@ type Peers struct {
 	// AllowUsers lists Tailscale login names accepted besides the daemon's
 	// own user.
 	AllowUsers []string `toml:"allow_users"`
+	// AllowTags lists Tailscale ACL tags (such as "tag:dev") accepted for
+	// peer discovery and incoming connections.
+	AllowTags []string `toml:"allow_tags"`
 }
 
 // Inventory configures what the daemon publishes about its panes.
@@ -224,6 +227,11 @@ func (c *Config) validate() error {
 	}
 	if len(c.Notify.Command) > 0 && c.Notify.Command[0] == "" {
 		return errors.New("notify.command starts with an empty program name")
+	}
+	for _, tag := range c.Peers.AllowTags {
+		if !strings.HasPrefix(tag, "tag:") || len(tag) <= len("tag:") {
+			return fmt.Errorf("peers.allow_tags: %q must look like \"tag:name\"", tag)
+		}
 	}
 	seen := map[string]bool{}
 	for i := range c.Mirror {

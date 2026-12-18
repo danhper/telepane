@@ -43,17 +43,11 @@ func Daemon(n tailnet.Network, listenAddr string, port int, dial DialFunc) Check
 			if err != nil {
 				return Result{name, Warn, "cannot find this host's tailnet address: " + err.Error(), "fix the tailscale check first"}
 			}
-			host := ""
-			for _, a := range self.Addrs {
-				if a.Is4() {
-					host = a.String()
-					break
-				}
+			ip, ok := tailnet.PrimaryAddr(self.Addrs)
+			if !ok {
+				return Result{name, Warn, "this host has no tailnet address", "fix the tailscale check first"}
 			}
-			if host == "" {
-				return Result{name, Warn, "this host has no tailnet IPv4 address", "fix the tailscale check first"}
-			}
-			addr = net.JoinHostPort(host, strconv.Itoa(port))
+			addr = net.JoinHostPort(ip.String(), strconv.Itoa(port))
 		}
 		if dial == nil {
 			d := net.Dialer{}

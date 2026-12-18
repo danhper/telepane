@@ -29,6 +29,8 @@ type Peer struct {
 	// UserID is the owner; 0 for tagged nodes.
 	UserID int64
 	Tagged bool
+	// Tags are the Tailscale ACL tags on this node, such as "tag:dev".
+	Tags []string
 }
 
 // Identity is who owns the node a connection came from.
@@ -37,6 +39,7 @@ type Identity struct {
 	Login  string
 	UserID int64
 	Tagged bool
+	Tags   []string
 }
 
 // Network is what the daemon needs from Tailscale.
@@ -49,12 +52,35 @@ type Network interface {
 	WhoIs(ctx context.Context, remote netip.AddrPort) (Identity, error)
 }
 
-// SamePeers filters peers to those owned by self's user, which is the default
-// set of hosts to subscribe to. Tagged nodes have no user and never match.
-func SamePeers(self Peer, peers []Peer) []Peer {
+// PrimaryAddr returns the preferred tailnet address from addrs: the first IPv4
+// address if present, otherwise the first valid address (IPv6).
+func PrimaryAddr(addrs []netip.Addr) (netip.Addr, bool) {
+	for _, a := range addrs {
+		if a.Is4() {
+			return a, true
+		}
+	}
+	for _, a := range addrs {
+		if a.IsValid() {
+			return a, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// SamePeers filters peers to those owned by self's user or carrying any tag
+// listed in allowTags. Without allowTags, tagged nodes never match.
+func SamePeers(self Peer, peers []Peer, allowTags ...string) []Peer {
 	var out []Peer
 	for _, p := range peers {
-		if !p.Tagged && p.UserID != 0 && p.UserID == self.UserID && p.Name != self.Name {
+		if p.Name == self.Name {
+			continue
+		}
+		if !p.Tagged && p.UserID != 0 && p.UserID == self.UserID {
+			out = append(out, p)
+			continue
+		}
+		if p.Tagged && hasAllowedTag(p.Tags, allowTags) {
 			out = append(out, p)
 		}
 	}
@@ -64,9 +90,9 @@ func SamePeers(self Peer, peers []Peer) []Peer {
 // Dialable filters peers to those worth dialling: SamePeers, minus nodes that
 // run a mobile or TV operating system, which cannot host a daemon and would
 // show up for ever as unreachable. An empty or unknown OS is kept.
-func Dialable(self Peer, peers []Peer) []Peer {
+func Dialable(self Peer, peers []Peer, allowTags ...string) []Peer {
 	var out []Peer
-	for _, p := range SamePeers(self, peers) {
+	for _, p := range SamePeers(self, peers, allowTags...) {
 		switch strings.ToLower(p.OS) {
 		case "ios", "ipados", "android", "tvos", "watchos", "visionos":
 			continue
@@ -77,10 +103,10 @@ func Dialable(self Peer, peers []Peer) []Peer {
 }
 
 // Authorize reports whether the caller at remote may use this daemon: the
-// caller must be a tailnet node owned by the same user as self, or by a login
-// listed in allowLogins. Tagged nodes and unknown addresses are refused. The
-// error says why.
-func Authorize(ctx context.Context, n Network, self Peer, remote net.Addr, allowLogins []string) error {
+// caller must be a tailnet node owned by the same user as self, owned by a
+// login listed in allowLogins, or a tagged node carrying a tag listed in
+// allowTags. Unknown addresses and unallowed nodes are refused.
+func Authorize(ctx context.Context, n Network, self Peer, remote net.Addr, allowLogins, allowTags []string) error {
 	ap, err := addrPort(remote)
 	if err != nil {
 		return fmt.Errorf("tailnet: refusing caller: %w", err)
@@ -90,6 +116,9 @@ func Authorize(ctx context.Context, n Network, self Peer, remote net.Addr, allow
 		return fmt.Errorf("tailnet: refusing %s: cannot identify caller: %w", ap.Addr(), err)
 	}
 	if id.Tagged {
+		if hasAllowedTag(id.Tags, allowTags) {
+			return nil
+		}
 		return fmt.Errorf("tailnet: refusing %s: node %q is a tagged node, not owned by a user", ap.Addr(), id.Node)
 	}
 	if id.UserID != 0 && id.UserID == self.UserID {
@@ -101,6 +130,20 @@ func Authorize(ctx context.Context, n Network, self Peer, remote net.Addr, allow
 		}
 	}
 	return fmt.Errorf("tailnet: refusing %s: node %q belongs to %q, who is not this daemon's user and is not allowed", ap.Addr(), id.Node, id.Login)
+}
+
+func hasAllowedTag(nodeTags, allowTags []string) bool {
+	for _, allowed := range allowTags {
+		if allowed == "" {
+			continue
+		}
+		for _, tag := range nodeTags {
+			if strings.EqualFold(tag, allowed) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func addrPort(a net.Addr) (netip.AddrPort, error) {

@@ -135,12 +135,12 @@ func TestCLIWhoIs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id != (Identity{Node: "bravo", Login: "user@example.com", UserID: 11}) {
+	if id.Node != "bravo" || id.Login != "user@example.com" || id.UserID != 11 || id.Tagged || len(id.Tags) != 0 {
 		t.Errorf("id = %+v", id)
 	}
 	n = newCLI("tailscale", (&fakeRun{whois: whoisTagged}).run)
 	id, err = n.WhoIs(ctx, netip.MustParseAddrPort("100.64.0.4:5000"))
-	if err != nil || !id.Tagged || id.UserID != 0 || id.Login != "" {
+	if err != nil || !id.Tagged || id.UserID != 0 || id.Login != "" || len(id.Tags) == 0 {
 		t.Errorf("tagged id = %+v, %v", id, err)
 	}
 }
@@ -152,13 +152,15 @@ func TestAuthorize(t *testing.T) {
 		Identities: map[netip.Addr]Identity{
 			netip.MustParseAddr("100.64.0.2"):        {Node: "bravo", Login: "user@example.com", UserID: 11},
 			netip.MustParseAddr("fd7a:115c:a1e0::2"): {Node: "bravo", Login: "user@example.com", UserID: 11},
-			netip.MustParseAddr("100.64.0.4"):        {Node: "delta", Login: "tagged-devices", Tagged: true},
+			netip.MustParseAddr("100.64.0.4"):        {Node: "delta", Login: "tagged-devices", Tagged: true, Tags: []string{"tag:prod"}},
+			netip.MustParseAddr("100.64.0.8"):        {Node: "devbox", Login: "tagged-devices", Tagged: true, Tags: []string{"tag:Dev"}},
 			netip.MustParseAddr("100.64.0.5"):        {Node: "echo", Login: "Other@Example.com", UserID: 22},
 			netip.MustParseAddr("100.64.0.6"):        {Node: "golf", Login: "third@example.com", UserID: 33},
 			netip.MustParseAddr("127.0.0.1"):         {Node: "alpha", Login: "user@example.com", UserID: 11},
 		},
 	}
 	allow := []string{"other@example.com"}
+	allowTags := []string{"tag:dev"}
 	tests := []struct {
 		name    string
 		remote  net.Addr
@@ -167,7 +169,8 @@ func TestAuthorize(t *testing.T) {
 		{"same user", &net.TCPAddr{IP: net.ParseIP("100.64.0.2"), Port: 1}, ""},
 		{"same user ipv4-in-ipv6", &net.TCPAddr{IP: net.ParseIP("::ffff:100.64.0.2"), Port: 1}, ""},
 		{"same user ipv6", &net.TCPAddr{IP: net.ParseIP("fd7a:115c:a1e0::2"), Port: 1}, ""},
-		{"tagged", &net.TCPAddr{IP: net.ParseIP("100.64.0.4"), Port: 1}, "tagged"},
+		{"tagged denied", &net.TCPAddr{IP: net.ParseIP("100.64.0.4"), Port: 1}, "tagged"},
+		{"tagged allowed", &net.TCPAddr{IP: net.ParseIP("100.64.0.8"), Port: 1}, ""},
 		{"other user allowed by login", &net.TCPAddr{IP: net.ParseIP("100.64.0.5"), Port: 1}, ""},
 		{"other user not allowed", &net.TCPAddr{IP: net.ParseIP("100.64.0.6"), Port: 1}, "not allowed"},
 		{"unknown address", &net.TCPAddr{IP: net.ParseIP("100.64.0.99"), Port: 1}, "cannot identify"},
@@ -177,7 +180,7 @@ func TestAuthorize(t *testing.T) {
 		{"nil", nil, "no remote"},
 	}
 	for _, tt := range tests {
-		err := Authorize(context.Background(), n, self, tt.remote, allow)
+		err := Authorize(context.Background(), n, self, tt.remote, allow, allowTags)
 		switch {
 		case tt.wantErr == "" && err != nil:
 			t.Errorf("%s: unexpected error %v", tt.name, err)
@@ -188,7 +191,7 @@ func TestAuthorize(t *testing.T) {
 	// A zero user id must never match a zero id on self.
 	zero := Peer{Name: "alpha"}
 	n.Identities[netip.MustParseAddr("100.64.0.7")] = Identity{Node: "x"}
-	if err := Authorize(context.Background(), n, zero, &net.TCPAddr{IP: net.ParseIP("100.64.0.7"), Port: 1}, nil); err == nil {
+	if err := Authorize(context.Background(), n, zero, &net.TCPAddr{IP: net.ParseIP("100.64.0.7"), Port: 1}, nil, nil); err == nil {
 		t.Error("zero user ids matched")
 	}
 }
@@ -214,5 +217,67 @@ func TestDialableSkipsMobileAndTV(t *testing.T) {
 	}
 	if want := "laptop,server,unknown,odd"; strings.Join(got, ",") != want {
 		t.Errorf("Dialable = %v, want %s", got, want)
+	}
+	peers = append(peers,
+		Peer{Name: "devvm", OS: "linux", Tagged: true, Tags: []string{"tag:dev"}},
+		Peer{Name: "prodvm", OS: "linux", Tagged: true, Tags: []string{"tag:prod"}},
+	)
+	got = nil
+	for _, p := range Dialable(self, peers, "tag:dev") {
+		got = append(got, p.Name)
+	}
+	if want := "laptop,server,unknown,odd,devvm"; strings.Join(got, ",") != want {
+		t.Errorf("Dialable with allowTags = %v, want %s", got, want)
+	}
+}
+
+func TestPrimaryAddr(t *testing.T) {
+	v4 := netip.MustParseAddr("100.64.0.1")
+	v6 := netip.MustParseAddr("fd7a:115c:a1e0::1")
+	if a, ok := PrimaryAddr([]netip.Addr{v6, v4}); !ok || a != v4 {
+		t.Fatalf("dual-stack = %v, %v; want %v", a, ok, v4)
+	}
+	if a, ok := PrimaryAddr([]netip.Addr{v6}); !ok || a != v6 {
+		t.Fatalf("ipv6-only = %v, %v; want %v", a, ok, v6)
+	}
+	if _, ok := PrimaryAddr(nil); ok {
+		t.Fatal("empty addrs returned ok")
+	}
+}
+
+func TestCLIStatusCancelDoesNotBlockWaiter(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	n := newCLI("tailscale", func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		select {
+		case <-release:
+			return []byte(statusFixture), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	// Leader blocks in `tailscale status`.
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := n.Self(context.Background())
+		leaderDone <- err
+	}()
+	<-started
+
+	// Waiter cancels quickly and must return without waiting for leader.
+	wctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_, err := n.Peers(wctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter err = %v, want DeadlineExceeded", err)
+	}
+	close(release)
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader err = %v", err)
 	}
 }
