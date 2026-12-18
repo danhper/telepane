@@ -539,3 +539,21 @@ func TestDisconnectResetsInputModes(t *testing.T) {
 	h.waitOutputContains("\x1b[?1000l")
 	h.waitOutputContains("\x1b[?1006l")
 }
+
+func TestCroppedMouseOffset(t *testing.T) {
+	h := start(t, nil)
+	c := h.d.accept(t)
+	// Remote pane is 20 rows tall on a 10-row local terminal with cursor at row 15:
+	// cropOffset(15, 20, 10) = 6, so local y=2 maps to remote y=8.
+	s := mkState(40, 20, "top")
+	s.Cursor = wire.Cursor{X: 0, Y: 15, Visible: true}
+	s.Modes = wire.Modes{Private: []int{1000, 1006}}
+	c.send(t, frameFor(nil, s, 1))
+	next[*wire.Ack](t, c)
+
+	h.term.type_(t, "\x1b[<0;5;2M")
+	in := next[*wire.Input](t, c)
+	if string(in.Data) != "\x1b[<0;5;8M" {
+		t.Fatalf("mouse input = %q, want \\x1b[<0;5;8M", in.Data)
+	}
+}

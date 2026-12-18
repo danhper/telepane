@@ -49,8 +49,9 @@ type Painter struct {
 	// painted[y] is what local row y shows. known says whether painted can be
 	// trusted: Start clears the screen, so it can; Resize, Invalidate and a
 	// failed write cannot.
-	painted [][]byte
-	known   bool
+	painted  [][]byte
+	known    bool
+	lastCrop int
 
 	// Cursor state. The desired values come from the last Paint; the "on
 	// screen" values are what the terminal has been told. vis is -1 when
@@ -176,6 +177,9 @@ func (p *Painter) Invalidate() {
 	p.vis = -1
 }
 
+// CropOffset returns the first remote row currently shown at local row 0.
+func (p *Painter) CropOffset() int { return p.lastCrop }
+
 // Notice shows a short one-line notice over the top-right corner, or with ""
 // removes it. It stays across Paints until removed.
 func (p *Painter) Notice(text string) error {
@@ -184,10 +188,14 @@ func (p *Painter) Notice(text string) error {
 		return nil
 	}
 	if !p.known {
-		// What is on screen is unknown, so only the overlay can be drawn; the
-		// next Paint repaints row 0 and redraws it.
-		if p.rows == 0 || p.notice == "" {
+		// What is on screen is unknown (for example after Resize before the
+		// first frame arrived): clear row 0 so an earlier overlay at another
+		// width does not leave ghost text behind.
+		if p.rows == 0 {
 			p.noticeOn = ""
+			return nil
+		}
+		if p.notice == "" && p.noticeOn == "" {
 			return nil
 		}
 		p.buf = append(p.buf[:0], syncOn...)
@@ -195,15 +203,17 @@ func (p *Painter) Notice(text string) error {
 			p.buf = append(p.buf, "\x1b[?25l"...)
 			p.vis = 0
 		}
-		p.buf = p.appendNotice(p.buf)
+		p.buf = appendCUP(p.buf, 1, 1)
+		p.buf = append(p.buf, resetSGR+"\x1b[2K"...)
+		if p.notice != "" {
+			p.buf = p.appendNotice(p.buf)
+		}
 		p.noticeOn = p.notice
 		p.posKnown = false
 		return p.finish(len(syncOn))
 	}
 	want := make([][]byte, p.rows)
-	if p.known {
-		copy(want, p.painted)
-	}
+	copy(want, p.painted)
 	return p.render(want)
 }
 
@@ -213,10 +223,15 @@ func (p *Painter) Paint(s *State) error {
 		return nil
 	}
 	off := cropOffset(s.Cursor.Y, s.Rows, p.rows)
+	p.lastCrop = off
 	want := make([][]byte, p.rows)
 	for y := range want {
 		if off+y < len(s.Lines) && off+y < s.Rows {
-			want[y] = s.Lines[off+y]
+			row := s.Lines[off+y]
+			if s.Cols > p.cols && len(row) > 0 {
+				row = clipRow(row, p.cols)
+			}
+			want[y] = row
 		}
 	}
 	p.wantX, p.wantY = s.Cursor.X, s.Cursor.Y-off
@@ -479,16 +494,13 @@ func appendRow(b, row []byte) []byte {
 }
 
 func (p *Painter) appendNotice(b []byte) []byte {
-	text := []rune(p.notice)
-	if len(text) > p.cols {
-		text = text[len(text)-p.cols:]
-	}
-	if len(text) == 0 {
+	text, width := trimLeftWidth(p.notice, p.cols)
+	if width == 0 {
 		return b
 	}
-	b = appendCUP(b, 1, p.cols-len(text)+1)
+	b = appendCUP(b, 1, p.cols-width+1)
 	b = append(b, "\x1b[0;7m"...)
-	b = append(b, string(text)...)
+	b = append(b, text...)
 	return append(b, resetSGR...)
 }
 

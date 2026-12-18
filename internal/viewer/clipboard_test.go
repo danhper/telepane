@@ -301,3 +301,60 @@ func TestPasteKeyInsidePasteIsText(t *testing.T) {
 		t.Fatal("looked for an image inside a paste")
 	}
 }
+
+func TestSplitBracketedPasteDoesNotWedge(t *testing.T) {
+	r := startPaste(t, []byte("img"), wire.PutImageResult{Path: "/rt/paste/x.png", Clipboard: true}, nil)
+	// Split both \x1b[200~ and \x1b[201~ across separate reads.
+	r.term.type_(t, "\x1b[20")
+	r.term.type_(t, "0~a\x16b\x1b[20")
+	r.term.type_(t, "1~")
+	want := "\x1b[200~a\x16b\x1b[201~"
+	if got := typed(t, r.c, len(want)); got != want {
+		t.Fatalf("daemon got %q, want %q", got, want)
+	}
+	if r.up.count() != 0 {
+		t.Fatal("uploaded image for Ctrl-V inside split bracketed paste")
+	}
+	// A Ctrl-V after the split paste end must trigger image upload normally.
+	r.term.type_(t, "\x16")
+	if got := typed(t, r.c, 1); got != "\x16" {
+		t.Fatalf("daemon got %q", got)
+	}
+	if r.up.count() != 1 {
+		t.Fatalf("uploads = %d, want 1 after split paste end", r.up.count())
+	}
+}
+
+func TestClipboardCopyInvalidatesSentImage(t *testing.T) {
+	r := startPaste(t, []byte("img"), wire.PutImageResult{Path: "/rt/paste/x.png", Clipboard: true}, nil)
+	r.term.type_(t, "\x16")
+	if got := typed(t, r.c, 1); got != "\x16" {
+		t.Fatalf("first paste got %q", got)
+	}
+	if r.up.count() != 1 {
+		t.Fatalf("uploads = %d, want 1", r.up.count())
+	}
+	// Remote program copies text (overwriting remote clipboard); next paste
+	// must re-upload the image instead of assuming it is still there.
+	r.c.send(t, &wire.Event{Kind: wire.EventClipboard, Data: []byte("other")})
+	r.c.send(t, frameFor(mkState(40, 10, "x"), mkState(40, 10, "y"), 2))
+	next[*wire.Ack](t, r.c)
+
+	r.term.type_(t, "\x16")
+	if got := typed(t, r.c, 1); got != "\x16" {
+		t.Fatalf("second paste got %q", got)
+	}
+	if r.up.count() != 2 {
+		t.Fatalf("uploads = %d, want 2 after remote clipboard event", r.up.count())
+	}
+}
+
+func TestPastePathWithSpacesQuoted(t *testing.T) {
+	res := wire.PutImageResult{Path: "/my dir/paste/a'b.png"}
+	r := startPaste(t, []byte("img"), res, nil)
+	r.term.type_(t, "\x16")
+	want := "'/my dir/paste/a'\\''b.png'"
+	if got := typed(t, r.c, len(want)); got != want {
+		t.Fatalf("daemon got %q, want %q", got, want)
+	}
+}
