@@ -47,7 +47,8 @@ never more than the pane's history-limit. With 0 the viewer stays on the
 terminal's alternate screen and leaves the scrollback alone. Clearing the
 history on the remote, resizing and reconnecting replace what this terminal's
 scrollback holds.`,
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeTargets,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("scrollback") && (scrollback < 0 || scrollback > config.MaxScrollback) {
 				return fmt.Errorf("--scrollback %d is not between 0 and %d", scrollback, config.MaxScrollback)

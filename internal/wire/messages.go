@@ -330,10 +330,14 @@ type PaneRef struct {
 }
 
 // CapturePaneParams are the parameters of MethodCapturePane. Lines limits the
-// result to the last Lines rows; zero means every row.
+// result to the last Lines rows; zero means every row. ANSI preserves escape
+// sequences (tmux -e). History includes history rows above the visible screen:
+// positive N includes the last N history rows, negative includes all history.
 type CapturePaneParams struct {
-	Pane  string `cbor:"1,keyasint"`
-	Lines int    `cbor:"2,keyasint,omitempty"`
+	Pane    string `cbor:"1,keyasint"`
+	Lines   int    `cbor:"2,keyasint,omitempty"`
+	ANSI    bool   `cbor:"3,keyasint,omitempty"`
+	History int    `cbor:"4,keyasint,omitempty"`
 }
 
 // CapturePaneResult is the result of MethodCapturePane: the visible rows as

@@ -238,8 +238,8 @@ func (s *Server) killPane(ctx context.Context, p wire.PaneRef) error {
 	return err
 }
 
-// capturePane returns what a pane shows as plain text. It exists so that a
-// client can tell panes apart without attaching to them.
+// capturePane returns what a pane shows, optionally with ANSI sequences and
+// scrollback history.
 func (s *Server) capturePane(ctx context.Context, p wire.CapturePaneParams) (*wire.CapturePaneResult, error) {
 	if !paneIDRE.MatchString(p.Pane) {
 		return nil, fmt.Errorf("%q is not a pane id", p.Pane)
@@ -247,7 +247,19 @@ func (s *Server) capturePane(ctx context.Context, p wire.CapturePaneParams) (*wi
 	if p.Lines < 0 {
 		return nil, fmt.Errorf("lines must not be negative, got %d", p.Lines)
 	}
-	out, err := s.o.Target.Run(ctx, "capture-pane", "-p", "-t", p.Pane)
+	args := []string{"capture-pane", "-p"}
+	if p.ANSI {
+		args = append(args, "-e")
+	}
+	switch {
+	case p.History < 0:
+		args = append(args, "-S", "-")
+	case p.History > 0:
+		h := min(p.History, 100_000)
+		args = append(args, "-S", "-"+strconv.Itoa(h))
+	}
+	args = append(args, "-t", p.Pane)
+	out, err := s.o.Target.Run(ctx, args...)
 	if err != nil {
 		return nil, err
 	}

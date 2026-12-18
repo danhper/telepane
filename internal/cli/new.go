@@ -90,11 +90,12 @@ most recently active session on HOST.`,
 			if noOpen {
 				return nil
 			}
-			_, err = openWindow(cmd.Context(), local, target, addr, name, true)
+			_, err = openWindow(cmd.Context(), local, target, addr, name, true, false, -1)
 			return err
 		},
 	}
 	cmd.Flags().StringVar(&host, "host", "", "the machine to create the window on")
+	_ = cmd.RegisterFlagCompletionFunc("host", completeHosts(false))
 	cmd.Flags().StringVar(&dir, "dir", "", "absolute working directory on HOST")
 	cmd.Flags().StringVar(&name, "name", "", "window name")
 	cmd.Flags().StringVar(&session, "session", "", "tmux session on HOST")

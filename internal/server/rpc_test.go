@@ -291,3 +291,24 @@ func TestRPCCaptureEmptyPaneAndErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestRPCCapturePaneANSIAndHistory(t *testing.T) {
+	srv := tmuxtest.Start(t)
+	pane := srv.NewSession("cap", 40, 5, `printf '\033[31mLINE-1\033[0m\nLINE-2\nLINE-3\nLINE-4\nLINE-5\nLINE-6\nLINE-7\n'; sleep 600`)
+	srv.WaitForText(pane, "LINE-7")
+	r := start(t, Options{Target: srv.Target, NoAuth: true})
+	c := newRPC(t, r)
+
+	resp := c.call(wire.MethodCapturePane, wire.CapturePaneParams{Pane: pane, ANSI: true, History: -1})
+	if !resp.OK {
+		t.Fatal(resp.Error)
+	}
+	var res wire.CapturePaneResult
+	if err := wire.Unmarshal(resp.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(res.Rows, "\n")
+	if !strings.Contains(joined, "\x1b[31mLINE-1") || !strings.Contains(joined, "LINE-7") {
+		t.Fatalf("ANSI+history capture missing expected output: %q", res.Rows)
+	}
+}

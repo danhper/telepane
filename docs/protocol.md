@@ -188,7 +188,7 @@ a peer exceeds one of these. The valid files are not affected.
 |---|---|---|
 | `new-window` | `NewWindowParams{dir, name, command, session, env}` | `NewWindowResult{pane, window, session}` |
 | `kill-pane` | `PaneRef{pane}` | none |
-| `capture-pane` | `CapturePaneParams{pane, lines}` | `CapturePaneResult{rows}` (visible text, trailing blank rows dropped, last `lines` rows when `lines` > 0) |
+| `capture-pane` | `CapturePaneParams{pane, lines, ansi, history}` | `CapturePaneResult{rows}` (trailing blank rows dropped; `ansi` keeps escape sequences, `history` includes scrollback, last `lines` rows when `lines` > 0) |
 | `put-image` | `PutImageParams{size, offset, data}` | `PutImageResult{path, clipboard}` on the last chunk, empty before |
 
 A connection may carry several requests, answered one at a time in order.
