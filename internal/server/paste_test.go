@@ -173,3 +173,20 @@ func TestPutImageRejects(t *testing.T) {
 	}
 	tmuxtest.Eventually(t, "reservations released", func() bool { return r.uploading.Load() == 0 })
 }
+
+func TestPutImageIdleTimeoutReleasesReservation(t *testing.T) {
+	setTiming(t, &rpcIdleTimeout, 80*time.Millisecond)
+	srv := tmuxtest.Start(t)
+	r := start(t, Options{Target: srv.Target, NoAuth: true})
+	c := newRPC(t, r)
+	resp := c.call(wire.MethodPutImage, wire.PutImageParams{Size: 1024, Data: fakePNG(16, 0)})
+	if !resp.OK {
+		t.Fatalf("first chunk failed: %s", resp.Error)
+	}
+	if got := r.uploading.Load(); got != 1024 {
+		t.Fatalf("reserved = %d, want 1024", got)
+	}
+	// Stop sending chunks; the idle read deadline must close the RPC session
+	// and release the reserved upload memory.
+	tmuxtest.Eventually(t, "idle upload released", func() bool { return r.uploading.Load() == 0 })
+}

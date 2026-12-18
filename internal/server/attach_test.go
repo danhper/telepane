@@ -782,3 +782,70 @@ func TestYieldToDesk(t *testing.T) {
 		return paneSize(s, pane) == "100x30" && s.Display(pane, "#{@telepane_pin}") == ""
 	})
 }
+
+func (v *viewer) text() string {
+	st := v.current()
+	if st == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, l := range st.Lines {
+		b.Write(l)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func TestOutOfRangeAckDoesNotWedge(t *testing.T) {
+	s := tmuxtest.Start(t)
+	pane := s.NewSession("ack", 60, 15, "exec sh")
+	v := attach(t, s, pane, 60, 15, false)
+	tmuxtest.Eventually(t, "initial frame", func() bool { return v.frames() >= 1 })
+
+	// A bogus future ack must be ignored rather than wedging the pacer.
+	v.send(&wire.Ack{Frame: 999999})
+	for i := range 8 {
+		marker := fmt.Sprintf("MARK-%d", i)
+		v.send(&wire.Input{Seq: uint64(i + 1), Data: []byte("echo " + marker + "\n")})
+		tmuxtest.Eventually(t, "frame containing "+marker, func() bool {
+			return strings.Contains(v.text(), marker)
+		})
+	}
+}
+
+func TestPaneMovedAcrossSessionsKeepsLiveUpdates(t *testing.T) {
+	// Disable the slow fallback timer so post-move updates prove the control
+	// client reattached to the new session and receives live %output.
+	setTiming(t, &fallbackInterval, time.Hour)
+	s := tmuxtest.Start(t)
+	pane := s.NewSession("src", 60, 15, "exec sh")
+	// Keep src alive with a second window when pane's window moves to dst.
+	s.Run("new-window", "-d", "-t", "src:", "sleep 600")
+	_ = s.NewSession("dst", 60, 15, "exec sh")
+	v := attach(t, s, pane, 60, 15, false)
+	tmuxtest.Eventually(t, "initial frame", func() bool { return v.frames() >= 1 })
+
+	// Move the window to dst; %window-unlinked triggers a capture that notices
+	// snap.SessionID changed and reattaches the control client to dst.
+	dstID := s.Display("dst", "#{session_id}")
+	s.Run("move-window", "-s", pane, "-t", "dst:")
+	tmuxtest.Eventually(t, "control client attached to dst", func() bool {
+		out, err := s.TryRun("list-clients", "-t", dstID, "-F", "#{client_control_mode}")
+		return err == nil && strings.Contains(out, "1")
+	})
+
+	s.Run("send-keys", "-t", pane, "printf 'MOVED-OK\\a\\n'", "Enter")
+	tmuxtest.Eventually(t, "live output after session move", func() bool {
+		return strings.Contains(v.text(), "MOVED-OK")
+	})
+	tmuxtest.Eventually(t, "bell after session move", func() bool {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		for _, ev := range v.events {
+			if ev.Kind == wire.EventBell {
+				return true
+			}
+		}
+		return false
+	})
+}

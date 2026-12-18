@@ -226,16 +226,31 @@ func (p *Publisher) Serve(ctx context.Context, conn *wire.Conn) error {
 
 	errc := make(chan error, 2)
 	stop := make(chan struct{})
-	defer close(stop)
-	go func() { errc <- p.readLoop(conn) }()
-	go func() { errc <- p.writeLoop(conn, sub, snapshot, stop) }()
+	readDone := make(chan struct{})
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		errc <- p.readLoop(conn)
+	}()
+	go func() {
+		defer close(writeDone)
+		errc <- p.writeLoop(conn, sub, snapshot, stop)
+	}()
 
+	var err error
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-errc:
-		return err
+		err = ctx.Err()
+	case err = <-errc:
 	}
+	close(stop)
+	if conn.CancelRead() {
+		<-readDone
+	}
+	if conn.CancelWrite() {
+		<-writeDone
+	}
+	return err
 }
 
 func (p *Publisher) readLoop(conn *wire.Conn) error {
