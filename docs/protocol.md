@@ -190,6 +190,13 @@ a peer exceeds one of these. The valid files are not affected.
 | `kill-pane` | `PaneRef{pane}` | none |
 | `capture-pane` | `CapturePaneParams{pane, lines}` | `CapturePaneResult{rows}` (visible text, trailing blank rows dropped, last `lines` rows when `lines` > 0) |
 | `put-image` | `PutImageParams{size, offset, data}` | `PutImageResult{path, clipboard}` on the last chunk, empty before |
+| `teleport-inspect` | `TeleportInspectParams{pane, ignore_pid, force}` | `TeleportInspectResult{kind, dir, home, git, claude, root_shell}` |
+| `teleport-prepare` | `TeleportPrepareParams{inspect, dir}` | `TeleportPrepareResult{dir, have}` |
+| `teleport-export` | `TeleportInspectParams{pane, ignore_pid, force, have, no_history}` | `TeleportExportResult{id, inspect, blobs}` |
+| `teleport-read` | `TeleportReadParams{id, name, offset}` | `TeleportReadResult{data, eof}` |
+| `teleport-write` | `TeleportWriteParams{id, name, offset, data}` | `TeleportWriteResult{received}` |
+| `teleport-import` | `TeleportImportParams{export, dir, session, force}` | `TeleportImportResult{pane, window, session, started, resume, backup}` |
+| `teleport-finish` | `TeleportFinishParams{id, pane, viewer, viewer_addr, ignore_pid, force}` | none |
 
 A connection may carry several requests, answered one at a time in order.
 
@@ -259,3 +266,234 @@ to show it on (see Notifications in `architecture.md`) and calls that machine's
 itself. `status` is `delivered`, `suppressed` (the user is looking at the pane)
 or `duplicate` (the key was used in the last 30 s); `host` is the machine that
 handled it. The call fails when nothing could show the notification.
+
+### Teleport
+
+The seven `teleport-*` methods move what runs in a pane to another machine by
+recreating it there; `docs/architecture.md` explains the design. The client
+(`telepane teleport`) keeps one RPC connection to the source daemon, the one
+that has the pane, and one to the target daemon, and makes these calls in
+order. Each call is on one connection only, and the two daemons never talk to
+each other: the client carries every byte.
+
+| Step | To | Call |
+|---|---|---|
+| 1 | source | `teleport-inspect` |
+| 2 | target | `teleport-prepare` with the inspect result |
+| 3 | source | `teleport-export` with `have` from the prepare result |
+| 4 | source, target | `teleport-read` then `teleport-write`, for every blob |
+| 5 | target | `teleport-import` with the export result |
+| 6 | source | `teleport-finish` |
+
+What each call guarantees:
+
+- **`teleport-inspect`** changes nothing. It works out what the pane runs
+  (`kind`: `shell` or `claude`, `wire.TeleportKindShell` and
+  `wire.TeleportKindClaude`), its directory `dir`, the source's `home`, the git
+  work tree (`git`: `root`, `subdir`, `branch`, `head`; absent outside a work
+  tree), the agent session (`claude`: `session`, `config_dir`, `config_set`,
+  `busy`) and `root_shell`, whether the pane's first process is a shell, which
+  means that an agent in it was started from a prompt. It fails when the pane
+  is gone or has exited, runs a program that is not a shell or Claude Code,
+  runs an agent that is `busy`, or has other programs on its terminal (the
+  `Others` of `program.Detect`: background or suspended jobs, which would die
+  with the pane), unless `force` is set. In a git work tree it also fails when
+  HEAD has no commit yet, or a merge, cherry-pick, revert, rebase or bisect is
+  in progress. `ignore_pid` is the process of the command that asks when it
+  was typed in the pane itself. When that process is called `telepane` and is
+  in the foreground process group, or one of its ancestors is (an agent runs
+  its tools in a group of their own, so a claude ancestor also counts), the
+  program of the pane is its parent, which is what ran before the command; but
+  when a claude process is among its ancestors, the nearest one is the
+  program, so a `telepane teleport` run by an agent's shell tool names the
+  agent and not the shell the tool started. Who is not one of the other
+  programs is in `architecture.md`.
+- **`teleport-prepare`** checks that the target can take the pane, and changes
+  nothing. `dir` is the directory named by the user; without it the target uses
+  the inspect result's `dir` with the source's `home` replaced by its own, and
+  the path unchanged when it is not under that home. The directory must exist.
+  For a git pane it must be in a work tree, at the same `subdir`, with no
+  uncommitted changes (untracked files count, ignored ones do not). For an
+  agent the session id must be well formed and, when the source used a
+  `CLAUDE_CONFIG_DIR`, the same path mapped to the target's home must exist.
+  When the source used the default directory, the target uses the
+  `CLAUDE_CONFIG_DIR` of its own daemon if that is an absolute path, and
+  `~/.claude` otherwise. The
+  result gives the directory the new pane will start in and, for a git pane,
+  `have`: the commits at HEAD, `refs/heads/*` and `refs/remotes/*` of the
+  target's repository, at most `wire.MaxTeleportHave` (4096).
+- **`teleport-export`** snapshots the pane into files in the source daemon's
+  staging directory and lists them in `blobs` (`name`, `size`). It changes
+  nothing the pane can see: not its index, work tree, HEAD, branches or
+  scrollback. It repeats what `teleport-inspect` does, so `inspect` in its
+  result is what the files were made from, and the client must use that one. The
+  files get one random `id` of 32 lowercase hex digits. The snapshot fails if
+  HEAD is no longer the commit that was inspected. The hidden ref
+  `refs/telepane/teleport/<id>` that holds the snapshot while the bundle is
+  made is deleted as soon as the bundle is written (or has failed), so
+  uncommitted work is not kept in the repository after the export. The export
+  also writes `meta.json` in the staging directory (see below). A blob over
+  `wire.MaxTeleportBlob` (512 MiB) fails the export. Whatever the export made is
+  removed when it fails.
+- **`teleport-read`** returns at most `wire.TeleportChunk` (256 KiB) bytes of a
+  blob from `offset`; `eof` says they reach the end of the file. Reading at or
+  past the end gives no data and `eof`.
+- **`teleport-write`** appends to a blob on the target, creating the staging
+  directory for `id` if needed. `offset` must be what the target already holds:
+  offset 0 starts the blob over, any other value that is not its current size
+  is an error. A chunk is at most `2 * wire.TeleportChunk`, and a blob at most
+  `wire.MaxTeleportBlob`. The result's `received` is the new size. The client
+  sends a first chunk even when it is empty, because that creates the file.
+  Each chunk written refreshes the age of the staging directory, so that a
+  slow upload is not swept as abandoned.
+- **`teleport-import`** recreates the pane on the target from the blobs written
+  under the export's `id`, in this order:
+  1. The checks of `teleport-prepare` are made again, since time has passed,
+     and every blob listed in `export.blobs` must be on disk with its size.
+     When `session` is set, that tmux session must exist. Anything wrong ends
+     the call here, with nothing changed.
+  2. For an agent, the transcript is installed. It goes first because it is
+     checked against what the target has, and a copy that stays behind when a
+     later step fails does no harm.
+  3. For a git pane, the work tree is changed last (see Work tree below).
+  4. A tmux window is created (`session` as in `new-window`), the program is
+     started in it, and its `pane` is the result.
+  5. The blobs are removed, except the scrollback when the new pane's first
+     process still has to read it.
+  6. For an agent, the daemon waits up to 10 s for a `claude` process on the
+     new pane's terminal. `started` says whether one appeared; it is always
+     true for a shell. Typing the command into a new shell can fail without
+     anyone seeing it (startup files that read the terminal, an agent that is
+     not installed). When `started` is false the conversation is on the target
+     all the same, and `resume` is the command that continues it:
+     `claude --resume <id>`, or `claude` when the session had no transcript.
+     It is empty for a shell.
+
+  `force` allows a transcript that differs from the source's to be replaced
+  (the flag of the command is `--replace-session`; it does not mean what
+  `--force` means for `teleport-inspect`). The replaced file is kept next to
+  it as `<id>.jsonl.<UTC timestamp>.bak`, which Claude Code does not list, and
+  `backup` is its path. Without `force` a different transcript refuses the
+  import.
+
+  **Work tree.** `gitsync.ApplyTo` runs in two phases. The first refuses with
+  nothing changed on the target except objects the bundle added to the
+  repository:
+  - The work tree is clean, and is not a sparse checkout (`core.sparseCheckout`
+    or skip-worktree entries): `read-tree` would skip the paths outside the
+    sparse set without a word.
+  - A detached HEAD on the target must be held by a branch, a remote branch or
+    a tag, unless it already is the pane's commit, because checking out
+    another commit would leave it unreferenced.
+  - The target's HEAD has history in common with the pane's commit
+    (`merge-base`).
+  - A branch of the pane's name on the target has no commit that the pane's
+    lacks (its tip is the pane's commit or an ancestor of it): the target does
+    not move a branch to a place that loses commits.
+  - The collision check: no file that the change creates exists already,
+    unless the target's HEAD tracks it. git
+    does not refuse to overwrite an ignored file, and a clean `status` does not
+    show one, so the target looks for them itself. It walks every leading
+    component of each new path, so an ignored file or a symlink where the
+    snapshot needs a directory is a collision. What HEAD tracks is not, since
+    the change replaces it: a tracked file that becomes a directory, or a
+    tracked directory that becomes a file and holds nothing else.
+
+  The second phase changes the work tree: `checkout` (with
+  `--no-overwrite-ignore`), `read-tree -m -u` and `reset`, all with hooks
+  disabled (`core.hooksPath=/dev/null`) so that a hook cannot change the tree
+  between steps. It ends by checking that the tree of the work tree equals the
+  snapshot's. Filters (clean/smudge, LFS), line-ending settings,
+  case-insensitive file systems and submodules can make the result differ, and
+  git would not say so. A failure in this phase leaves the work tree partly
+  changed. The target then keeps the snapshot as `refs/telepane/teleport/<id>`
+  and the error says so and names it, so that nothing the pane had is lost.
+  On success, and on a refusal in the first phase, that ref is removed.
+- **`teleport-finish`** ends a teleport on whichever daemon gets it: the daemon
+  removes the staging directory for `id`. It is also what the client sends to
+  the daemons when a step fails. On the source, with `pane` set, the old pane
+  is killed; with `viewer` as well it is respawned instead (`respawn-pane -k`)
+  as the daemon's own `telepane attach -- <viewer>`, with `--addr
+  <viewer_addr>` when that is set, and with `TELEPANE_CONFIG` and
+  `TELEPANE_RUNTIME_DIR` copied from the daemon's environment when they are
+  set, so that the viewer finds the same config and host cache. `viewer` is
+  `HOST:PANE`, or `PANE` when `viewer_addr` is given. Without `pane` nothing
+  happens to any pane. The client sends `teleport-finish` to the target only
+  after a failure that is a refusal or a failed transfer: after a success the
+  target may still hold the scrollback, which the new pane's first process
+  reads and removes, and after a lost connection during `teleport-import` the
+  daemon may still be at work.
+
+  Minutes can pass between the export and the end, so before it kills or
+  respawns `pane` the source checks that the pane still runs what was
+  exported. `meta.json` must name this pane (else the export expired or was
+  finished), and a fresh inspect of the pane, with `ignore_pid` and without
+  `force`, must succeed and give the same kind and process id and the same
+  transcript stamp (`program.TranscriptStamp`: size and modification time of
+  the conversation file). The fresh inspect also fails when the agent has
+  become busy or the pane has new other programs. When any of this differs the
+  call fails, the pane keeps running next to its copy, and nothing is removed.
+  `force` skips the check, but `meta.json` must still name the pane. The check
+  is made only when `pane` is set.
+
+**Blobs.** `name` is one of three:
+
+| `name` | Constant | Content |
+|---|---|---|
+| `bundle` | `wire.TeleportBundle` | A git bundle with the snapshot of the work tree. Absent when the target already has the snapshot. |
+| `history` | `wire.TeleportHistory` | The scrollback of a shell, ready to be written to a terminal. Absent for an agent, when the user asked for none (`no_history`) and when there is none. |
+| `transcript` | `wire.TeleportTranscript` | The agent's conversation file (JSONL), copied when the export is made so that all chunks are of one instant. Absent when the session has no transcript yet. |
+
+Any other name is an error. The scrollback is cut to its newest 16 MiB.
+
+**One daemon.** Source and target keep their files under the same id, so
+they must be two daemons. The client compares the addresses its two
+connections reached, not the names it was given, since two names can lead to
+one daemon, and refuses when they are the same.
+
+**Chunking.** A blob moves in chunks of at most `wire.TeleportChunk` (256 KiB),
+small enough to cross a slow link within the 10 s a daemon gives each write
+(a bundle is compressed already, so the stream's compression does not help). The client calls `teleport-read` at
+offsets 0, n, 2n, ... and passes each chunk to `teleport-write` at the same
+offset, until `eof`, and fails the teleport when the bytes it moved are not
+the blob's `size`. Each call has the usual 30 s limit; `teleport-prepare`,
+`teleport-export` and `teleport-import`, which run git over the work tree, get
+10 minutes. The daemon runs one teleport request at a time, so a long
+`export` holds up the reads of another one.
+
+**Ids.** An `id` is 32 lowercase hex digits and names a directory under the
+daemon's runtime directory; anything else is rejected, so an id cannot name
+another path. The source chooses it. The target takes the same one from the
+first `teleport-write` of a blob. The same id names the git ref
+`refs/telepane/teleport/<id>`: on the source only while the bundle is made,
+on the target only while the work tree is changed, or for good after a partial
+change.
+
+**`have`.** The target says which commits it has, and the source makes the
+bundle with `git bundle create` from the snapshot, leaving out everything
+those commits reach. The bundle then holds the snapshot commit, which carries the
+uncommitted changes, and the commits the target lacks, whatever the size of the
+repository. It is not written at
+all when the snapshot is already reachable, that is, when the work tree had no
+changes and the target has the commit. Ids that the source does not have are
+ignored; an id that is not 40 to 64 hex digits is an error. The target applies the
+bundle with a fetch, so a commit that left the target between `prepare` and
+`import` makes the import fail.
+
+**Old daemons.** A daemon from before this feature answers `unknown method
+"teleport-inspect"` (and the same for the others). The client turns that into
+"telepane on HOST is too old to teleport: run 'telepane update'" when it comes
+from `teleport-inspect` or `teleport-prepare`, the first call to each machine.
+A target that knows the methods but not the `kind` of the export refuses
+`teleport-import` and says to update telepane on it.
+
+**Staging directory and expiry.** Files of a teleport are kept in
+`<runtime>/teleport/<id>/`, mode 0700, files 0600. On the source the directory
+also holds `meta.json`, with the `pane` that was exported, its `kind`, the
+`pid` of the process that owns its foreground and, for an agent, the
+transcript `stamp`; `teleport-finish` compares these with the pane. A teleport
+that is never finished is removed after one hour, counted from the last change
+of its directory (each chunk written counts). The check runs when the next
+teleport starts on that daemon (`teleport-export`, or a `teleport-write` at
+offset 0), not on a timer; an expired id then answers `teleport-read` with "no
+such teleport file".

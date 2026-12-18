@@ -69,6 +69,9 @@ type Options struct {
 	Sender notify.Sender
 	// RuntimeDir is the fleet cache root.
 	RuntimeDir string
+	// Home is the user's home directory, which teleport uses to translate
+	// paths between machines. Default: the real one.
+	Home string
 	// Logger defaults to one that discards everything.
 	Logger *slog.Logger
 	// Clipboard receives the images viewers paste (put-image). nil means
@@ -101,7 +104,9 @@ type Server struct {
 	// together.
 	uploading atomic.Int64
 	instMu    sync.Mutex
-	up        *upload
+	// tpMu serializes the teleport requests: they share files on disk.
+	tpMu sync.Mutex
+	up   *upload
 	// stop ends Run; it is set while Run is running. restarting records that
 	// it was asked to by install-binary. stopped is closed when Run ends.
 	stop       context.CancelFunc

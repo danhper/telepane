@@ -115,6 +115,8 @@ telepane attach duvel:%12            # show a remote pane in this terminal
 telepane open duvel:%12              # same, in its own local tmux window (or focus it)
 telepane new --host duvel --dir /home/me/src/api -- claude
 telepane kill duvel:%12
+telepane teleport --to duvel         # type in a pane: move it to duvel
+telepane teleport --to duvel orval:%12   # move another pane
 telepane capture --lines 5 duvel:%12   # print what a pane shows, as plain text
 telepane notify --title "Claude" "needs your permission"   # show it where you are
 ```
@@ -146,6 +148,79 @@ screen arrive last.
   many lines are kept (default 10000, never more than the `history-limit` of
   the tmux pane the viewer runs in). `0` turns it off: the viewer then stays on
   the alternate screen and never touches your scrollback.
+
+### Teleport
+
+`teleport` moves what runs in a pane to another machine by starting it again
+there, in a new tmux window, and prints the new pane (`duvel:%31`). It does not
+move processes: only what is needed to start the program again travels.
+
+- It can move a shell that waits at its prompt, and Claude Code. A pane that
+  runs anything else (an editor, `ssh`, a build) is refused.
+- A shell starts again in the same directory with its scrollback, which is
+  replayed so that it scrolls into the new pane's history. Claude Code resumes
+  its conversation: the transcript is copied and the agent is started with
+  `--resume`. Claude Code has to be installed and logged in on the target.
+- In a git repository the target must have a clone at the same path, relative
+  to the home directory (or at `--dir`), with no uncommitted changes and no
+  sparse checkout. It is put on the same branch and commit and receives the
+  uncommitted changes and the untracked files. The clone must share history
+  with the pane's, its branch of that name must not have commits the pane
+  lacks, and a detached HEAD there must be held by a branch or a tag. `git`
+  has to be installed on the machine that has the pane and, for a repository,
+  on the target. Outside a repository only the directory has to exist, and no
+  file is copied.
+- Before it changes the clone, the target checks that no ignored or untracked
+  file is in the way of the files it will write, because git would overwrite
+  such a file without asking. After the change it checks that the work tree
+  equals what the pane had. If that fails (clean/smudge filters or LFS, line
+  ending settings, a case-insensitive file system and submodules can all make
+  files differ) the command stops and says so. The pane's state is then kept
+  in the clone as the commit `refs/telepane/teleport/<id>`, which the message
+  names. Look at `git status` there before trying again.
+- Not moved: files that git ignores, what was staged (it arrives unstaged),
+  the contents of submodules, LFS objects that were never pushed, background
+  jobs, shell variables and the shell's command history, and anything outside
+  a git repository. Of an agent only the conversation file (`.jsonl`) moves,
+  not the directories Claude Code keeps beside it for a session, and the
+  agent is started without the options it had (a model, a permission mode).
+- A pane of this machine becomes a viewer of the new pane, so it stays where it
+  is on screen. A pane of another machine is killed and the new one is opened
+  here. `--close` kills the old pane in both cases; `--keep` leaves it running.
+  With `--keep` the same session runs on two machines and the two diverge.
+- The old pane keeps its uncommitted changes, which are now stale. To move the
+  pane back, clean that copy first (the target must be clean).
+- A pane is refused while its agent is working, so that the turn in progress is
+  not lost, and while other programs run in it: background or suspended jobs,
+  which would die with it. `--force` moves it anyway and loses them. The
+  program you typed `telepane teleport` in does not count, nor an agent's own
+  helper processes.
+- If the target already has a conversation with the same id that differs from
+  the pane's, the command refuses. `--replace-session` replaces it, and the
+  old file stays next to it as `<id>.jsonl.<timestamp>.bak`; the command says
+  where.
+- The pane is checked again before the old one is closed or turned into a
+  viewer. If it changed while it was being moved (another program started,
+  the agent went on), it is left running next to its copy and the command says
+  so. `--force` skips this check.
+- When the agent does not start in the new pane within 10 seconds, the old pane
+  is left running. The command exits non-zero and prints the command that
+  continues the conversation on the target (`claude --resume <id>`).
+- When the target refuses, nothing was moved and the pane runs where it was.
+  When the connection to the target is lost during the last step, the target
+  may or may not have recreated the pane: the command says so, so look there
+  before trying again.
+
+Nothing changes on either machine until both have said they can take the pane.
+`--no-history` leaves the scrollback behind. `--session` picks the tmux session
+on the target and must exist. A machine whose daemon is older than this feature
+is reported; run `telepane update`.
+
+When the pane's agent used the default configuration directory, the target
+puts the conversation in its own daemon's `CLAUDE_CONFIG_DIR` if that is set,
+and starts the agent with it. On macOS telepane cannot read another process's
+environment, so for a pane there it assumes the daemon's own variable is the
+agent's.
 
 ### Clipboard and bell
 

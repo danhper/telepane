@@ -107,6 +107,55 @@ func (s *Server) dispatch(ctx context.Context, req *wire.Request, up *imageUploa
 			break
 		}
 		result, err = s.notifier.Handle(ctx, p)
+	case wire.MethodTeleportInspect:
+		var p wire.TeleportInspectParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.teleportInspect(ctx, p)
+	case wire.MethodTeleportExport:
+		var p wire.TeleportInspectParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.teleportExport(ctx, p)
+	case wire.MethodTeleportPrepare:
+		var p wire.TeleportPrepareParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.teleportPrepare(ctx, p)
+	case wire.MethodTeleportRead:
+		var p wire.TeleportReadParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.teleportRead(p)
+	case wire.MethodTeleportWrite:
+		var p wire.TeleportWriteParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.teleportWrite(ctx, p)
+	case wire.MethodTeleportImport:
+		var p wire.TeleportImportParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		result, err = s.teleportImport(ctx, p)
+	case wire.MethodTeleportFinish:
+		var p wire.TeleportFinishParams
+		if err = wire.Unmarshal(req.Params, &p); err != nil {
+			err = fmt.Errorf("bad parameters: %w", err)
+			break
+		}
+		err = s.teleportFinish(ctx, p)
 	default:
 		err = fmt.Errorf("unknown method %q", req.Method)
 	}

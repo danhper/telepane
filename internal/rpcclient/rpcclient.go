@@ -1,6 +1,6 @@
 // Package rpcclient calls the methods of a telepane daemon's RPC session
 // (docs/protocol.md): new-window, kill-pane, capture-pane, notify, install-binary
-// and put-image.
+// and put-image, and gives the teleport command a connection to make its own.
 package rpcclient
 
 import (
@@ -56,6 +56,8 @@ type client struct {
 	c    *wire.Conn
 	stop func() bool
 	id   uint64
+	// timeout bounds each call; zero means callTimeout.
+	timeout time.Duration
 }
 
 func dial(ctx context.Context, o Options) (*client, error) {
@@ -84,9 +86,13 @@ func (cl *client) close() {
 	_ = cl.nc.Close()
 }
 
-// call sends one request and waits for its answer, within callTimeout.
+// call sends one request and waits for its answer, within the timeout.
 func (cl *client) call(method string, params, result any) error {
-	_ = cl.nc.SetDeadline(time.Now().Add(callTimeout))
+	timeout := cl.timeout
+	if timeout <= 0 {
+		timeout = callTimeout
+	}
+	_ = cl.nc.SetDeadline(time.Now().Add(timeout))
 	cl.id++
 	req := &wire.Request{ID: cl.id, Method: method}
 	if params != nil {
@@ -236,3 +242,30 @@ func IsUnknownMethod(err error) bool {
 	var re *RemoteError
 	return errors.As(err, &re) && strings.HasPrefix(re.Msg, "unknown method")
 }
+
+// Conn is an RPC connection that stays open for several calls, answered one
+// at a time.
+type Conn struct{ cl *client }
+
+// Dial opens an RPC connection. Close it when done.
+func Dial(ctx context.Context, o Options) (*Conn, error) {
+	cl, err := dial(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	return &Conn{cl: cl}, nil
+}
+
+// Call sends one request and decodes the result into result, which may be
+// nil. A timeout of zero means the usual 30 s; a request that makes the daemon
+// run git over a large repository needs more.
+func (c *Conn) Call(method string, params, result any, timeout time.Duration) error {
+	c.cl.timeout = timeout
+	return c.cl.call(method, params, result)
+}
+
+// Close ends the connection.
+func (c *Conn) Close() { c.cl.close() }
+
+// RemoteAddr is the address the connection reached, after name resolution.
+func (c *Conn) RemoteAddr() string { return c.cl.nc.RemoteAddr().String() }
