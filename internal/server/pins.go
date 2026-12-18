@@ -68,9 +68,10 @@ type Pins struct {
 	seq     uint64
 	closed  bool
 
-	kick chan struct{}
-	stop chan struct{}
-	done chan struct{}
+	kick       chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	done       chan struct{}
 }
 
 // pinWindow is a window this daemon may have pinned.
@@ -124,16 +125,18 @@ func NewPins(o PinsOptions) *Pins {
 	if o.Timeout <= 0 {
 		o.Timeout = tmuxTimeout
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	p := &Pins{
 		r: o.Runner, owner: o.Owner, log: o.Logger, timeout: o.Timeout,
 		check: pinCheckInterval, orphans: orphanInterval,
 		backoff: pinBackoff, backoffMax: pinBackoffMax,
-		op:      make(chan struct{}, 1),
-		holders: map[*Holder]struct{}{},
-		windows: map[string]*pinWindow{},
-		kick:    make(chan struct{}, 1),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+		op:         make(chan struct{}, 1),
+		holders:    map[*Holder]struct{}{},
+		windows:    map[string]*pinWindow{},
+		kick:       make(chan struct{}, 1),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+		done:       make(chan struct{}),
 	}
 	go p.janitor()
 	return p
@@ -230,7 +233,7 @@ func (h *Holder) Release() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*p.timeout)
 	defer cancel()
 	if p.lock(ctx) {
-		p.reconcile(false)
+		p.reconcile(context.Background(), false)
 		p.unlock()
 	} else {
 		wake(p.kick)
@@ -246,7 +249,7 @@ func (h *Holder) settle(ctx context.Context) error {
 		wake(p.kick)
 		return nil
 	}
-	p.reconcile(false)
+	p.reconcile(context.Background(), false)
 	p.unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -288,17 +291,17 @@ func (p *Pins) lock(ctx context.Context) bool {
 
 func (p *Pins) unlock() { <-p.op }
 
-func (p *Pins) tmuxCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), p.timeout)
+func (p *Pins) tmuxCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, p.timeout)
 }
 
 // reconcile drives tmux towards the wanted state. The op lock is held. With
 // force, backoff is ignored (shutdown).
-func (p *Pins) reconcile(force bool) {
+func (p *Pins) reconcile(parent context.Context, force bool) {
 	// Each pass settles every window once; a pass can change what is wanted
 	// (a pin fails, a pane turns out to have moved), so a few passes run.
 	for range 4 {
-		if !p.pass(force) {
+		if parent.Err() != nil || !p.pass(parent, force) {
 			return
 		}
 	}
@@ -306,7 +309,7 @@ func (p *Pins) reconcile(force bool) {
 
 // pass makes one attempt at every window and reports whether another pass is
 // needed.
-func (p *Pins) pass(force bool) (again bool) {
+func (p *Pins) pass(parent context.Context, force bool) (again bool) {
 	now := time.Now()
 	p.mu.Lock()
 	// Holders that have not been placed yet are pinned first, which finds
@@ -345,14 +348,14 @@ func (p *Pins) pass(force bool) (again bool) {
 		p.mu.Lock()
 		s := h.spec()
 		p.mu.Unlock()
-		p.pin(h, "", s)
+		p.pin(parent, h, "", s)
 		again = true
 	}
 	for _, j := range jobs {
 		if j.h != nil {
-			again = p.pin(j.h, j.window, j.spec) || again
+			again = p.pin(parent, j.h, j.window, j.spec) || again
 		} else {
-			p.release(j.window)
+			p.release(parent, j.window)
 		}
 	}
 	return again
@@ -360,8 +363,8 @@ func (p *Pins) pass(force bool) (again bool) {
 
 // pin pins window for h at spec. window is empty when h's window is not known
 // yet. It reports whether the wanted state changed.
-func (p *Pins) pin(h *Holder, window string, spec pinSpec) (changed bool) {
-	ctx, cancel := p.tmuxCtx()
+func (p *Pins) pin(parent context.Context, h *Holder, window string, spec pinSpec) (changed bool) {
+	ctx, cancel := p.tmuxCtx(parent)
 	info, err := tmuxctl.ReadWindow(ctx, p.r, spec.pane)
 	cancel()
 	if err != nil {
@@ -387,7 +390,7 @@ func (p *Pins) pin(h *Holder, window string, spec pinSpec) (changed bool) {
 	saved := w.saved
 	p.mu.Unlock()
 
-	ctx, cancel = p.tmuxCtx()
+	ctx, cancel = p.tmuxCtx(parent)
 	err = tmuxctl.ApplyPin(ctx, p.r, info, saved, spec.pane, spec.cols, spec.rows)
 	cancel()
 	if err != nil {
@@ -415,7 +418,7 @@ func (p *Pins) pinFailed(h *Holder, err error) {
 }
 
 // release puts window back as it was before the first pin.
-func (p *Pins) release(window string) {
+func (p *Pins) release(parent context.Context, window string) {
 	p.mu.Lock()
 	w := p.windows[window]
 	if w == nil {
@@ -426,7 +429,7 @@ func (p *Pins) release(window string) {
 	saved := w.saved
 	p.mu.Unlock()
 
-	ctx, cancel := p.tmuxCtx()
+	ctx, cancel := p.tmuxCtx(parent)
 	err := tmuxctl.ReleasePin(ctx, p.r, saved)
 	cancel()
 	if err != nil && serverGone(err) {
@@ -461,11 +464,13 @@ func (p *Pins) janitor() {
 	var lastScan time.Time
 	for {
 		select {
-		case <-p.stop:
+		case <-p.stopCtx.Done():
 			return
 		case <-p.kick:
-			p.lock(context.Background())
-			p.reconcile(false)
+			if !p.lock(p.stopCtx) {
+				return
+			}
+			p.reconcile(p.stopCtx, false)
 			p.unlock()
 		case <-tick.C:
 			p.mu.Lock()
@@ -475,9 +480,11 @@ func (p *Pins) janitor() {
 				continue
 			}
 			lastScan = time.Now()
-			p.lock(context.Background())
-			p.scan()
-			p.reconcile(false)
+			if !p.lock(p.stopCtx) {
+				return
+			}
+			p.scan(p.stopCtx)
+			p.reconcile(p.stopCtx, false)
 			p.unlock()
 		}
 	}
@@ -485,8 +492,8 @@ func (p *Pins) janitor() {
 
 // scan reads the host and updates the wanted state from it. The op lock is
 // held.
-func (p *Pins) scan() {
-	ctx, cancel := p.tmuxCtx()
+func (p *Pins) scan(parent context.Context) {
+	ctx, cancel := p.tmuxCtx(parent)
 	hs, err := tmuxctl.ReadHostState(ctx, p.r)
 	cancel()
 	if err != nil {
@@ -523,6 +530,12 @@ func (p *Pins) scan() {
 					h.engaged = false
 				}
 			}
+			continue
+		}
+		if hs.WindowPanes[id] > 1 && !hs.WindowZoomed[id] {
+			// Another pane was split into this window after we pinned it while
+			// it had only one pane: re-apply so the held pane is zoomed.
+			w.applied = pinSpec{}
 		}
 	}
 	for id, raw := range hs.Pins {
@@ -553,14 +566,18 @@ func (p *Pins) Close(ctx context.Context) error {
 	}
 	clear(p.holders)
 	p.mu.Unlock()
-	close(p.stop)
-	<-p.done
+	p.stopCancel()
+	select {
+	case <-p.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if !p.lock(ctx) {
 		return ctx.Err()
 	}
 	defer p.unlock()
 	for {
-		p.reconcile(true)
+		p.reconcile(ctx, true)
 		p.mu.Lock()
 		n := len(p.windows)
 		p.mu.Unlock()

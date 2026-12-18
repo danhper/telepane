@@ -225,6 +225,21 @@ func TestHostStateDeskActivity(t *testing.T) {
 	if hs.DeskActivity(window) == 0 {
 		t.Fatalf("no desk activity for %s: %+v", window, hs.Clients)
 	}
+
+	// Switching the desk client to another window in the same session stops
+	// reporting desk activity for the original window.
+	otherPane := s.Run("new-window", "-P", "-F", "#{pane_id}", "-t", "desk:", "sleep 600")
+	otherWin := s.Display(otherPane, "#{window_id}")
+	hs, err = tmuxctl.ReadHostState(ctxT(t), s.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hs.DeskActivity(window); got != 0 {
+		t.Fatalf("desk activity for unfocused window %s = %d, want 0", window, got)
+	}
+	if got := hs.DeskActivity(otherWin); got == 0 {
+		t.Fatalf("no desk activity for focused window %s", otherWin)
+	}
 }
 
 func TestSessionOf(t *testing.T) {

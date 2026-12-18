@@ -630,3 +630,67 @@ func TestShutdownRestoresWindows(t *testing.T) {
 		t.Fatalf("after shutdown:\n%s\nwant:\n%s", got, before)
 	}
 }
+
+func TestDeskActivityInOtherWindowDoesNotYield(t *testing.T) {
+	setTiming(t, &pinCheckInterval, 50*time.Millisecond)
+	s := tmuxtest.Start(t)
+	pane := s.NewSession("desk", 100, 30, "exec sh")
+	desk := s.AttachClient("desk", 100, 31)
+	tmuxtest.Eventually(t, "desk size", func() bool { return paneSize(s, pane) == "100x30" })
+
+	v := attach(t, s, pane, 60, 15, false)
+	tmuxtest.Eventually(t, "pin", func() bool { return paneSize(s, pane) == "60x15" })
+
+	// Create and focus a second window in the same session, then type at the desk.
+	s.Run("new-window", "-t", "desk:", "exec sh")
+	pinned := time.Now().Unix()
+	tmuxtest.Eventually(t, "the next second", func() bool { return time.Now().Unix() > pinned })
+	desk.Type("x")
+	time.Sleep(250 * time.Millisecond)
+
+	if got := paneSize(s, pane); got != "60x15" {
+		t.Fatalf("typing in another window unpinned the viewed window: size = %s, want 60x15", got)
+	}
+	if err := v.close(); err != nil {
+		t.Fatalf("ServeAttach: %v", err)
+	}
+}
+
+func TestSplitSinglePaneWindowRezooms(t *testing.T) {
+	setTiming(t, &pinCheckInterval, 50*time.Millisecond)
+	s := tmuxtest.Start(t)
+	pane := s.NewSession("solo", 100, 30, "exec sh")
+	v := attach(t, s, pane, 50, 12, false)
+	tmuxtest.Eventually(t, "initial pin", func() bool { return paneSize(s, pane) == "50x12" })
+
+	// Split the previously single-pane window while held; janitor must zoom it back.
+	s.Run("split-window", "-d", "-t", pane, "sleep 600")
+	tmuxtest.Eventually(t, "rezoom after split", func() bool {
+		return s.Display(pane, "#{window_zoomed_flag}") == "1" && paneSize(s, pane) == "50x12"
+	})
+	if err := v.close(); err != nil {
+		t.Fatalf("ServeAttach: %v", err)
+	}
+}
+
+func TestPinsCloseRespectsContext(t *testing.T) {
+	setTiming(t, &pinCheckInterval, 10*time.Millisecond)
+	inScan := make(chan struct{})
+	var once sync.Once
+	r := &interceptRunner{}
+	r.set(func(ctx context.Context, args []string) (string, error, bool) {
+		once.Do(func() { close(inScan) })
+		<-ctx.Done()
+		return "", ctx.Err(), true
+	})
+	pins := NewPins(PinsOptions{Runner: r, Owner: testOwner, Timeout: 5 * time.Second})
+	<-inScan
+
+	begin := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = pins.Close(ctx)
+	if d := time.Since(begin); d > time.Second {
+		t.Fatalf("Close took %v, ignored stop cancellation", d)
+	}
+}

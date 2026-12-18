@@ -167,6 +167,24 @@ func (s *Server) Addr() net.Addr {
 	return s.addr
 }
 
+// pinOwnerAlive reports whether a pin's owner string belongs to this daemon or
+// another live process owned by the same user, so a restarting daemon does not
+// sweep active pins held by a sibling daemon.
+func pinOwnerAlive(owner, self string) bool {
+	if owner == self {
+		return true
+	}
+	pidStr, _, ok := strings.Cut(owner, "-")
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 1 || pid == os.Getpid() {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+
 // ShortHostname returns the lower-case OS host name up to its first dot.
 func ShortHostname() string {
 	h, err := os.Hostname()
@@ -230,7 +248,7 @@ func (s *Server) run(ctx context.Context) error {
 	if err := os.MkdirAll(s.o.RuntimeDir, 0o700); err != nil {
 		return fmt.Errorf("runtime directory: %w", err)
 	}
-	released, err := tmuxctl.SweepPins(ctx, s.o.Target, func(owner string) bool { return owner == s.owner })
+	released, err := tmuxctl.SweepPins(ctx, s.o.Target, func(owner string) bool { return pinOwnerAlive(owner, s.owner) })
 	if err != nil {
 		s.log.Warn("could not release stale window pins", "err", err)
 	} else if released > 0 {
