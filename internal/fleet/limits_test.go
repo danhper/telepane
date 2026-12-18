@@ -79,9 +79,10 @@ func mirrored(t *testing.T, cache *Cache, host string) map[string]int {
 	root := cache.mirrorRoot(host)
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() {
-			rel, _ := filepath.Rel(root, p)
-			st, _ := os.Stat(p)
-			out[filepath.ToSlash(rel)] = int(st.Size())
+			if st, serr := os.Stat(p); serr == nil {
+				rel, _ := filepath.Rel(root, p)
+				out[filepath.ToSlash(rel)] = int(st.Size())
+			}
 		}
 		return nil
 	})
