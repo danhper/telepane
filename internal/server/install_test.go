@@ -265,3 +265,15 @@ func TestOldDaemonAnswersUnknownMethod(t *testing.T) {
 		t.Errorf("response = %+v", resp)
 	}
 }
+
+func TestIsSystemdService(t *testing.T) {
+	if !isSystemdService("abc123", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/telepane.service\n") {
+		t.Error("real telepane.service cgroup was rejected")
+	}
+	if isSystemdService("abc123", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn.scope\n") {
+		t.Error("inherited INVOCATION_ID in interactive shell falsely matched")
+	}
+	if isSystemdService("", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/telepane.service\n") {
+		t.Error("empty INVOCATION_ID falsely matched")
+	}
+}

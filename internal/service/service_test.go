@@ -395,3 +395,70 @@ func TestDefinitionsRestartAfterAnErrorExit(t *testing.T) {
 		t.Errorf("plist does not keep the agent alive:\n%s", plist)
 	}
 }
+
+func TestStartAndStop(t *testing.T) {
+	t.Run("linux", func(t *testing.T) {
+		m, f, _ := newMgr(t, "linux")
+		if err := m.Install(); err != nil {
+			t.Fatal(err)
+		}
+		f.calls = nil
+		if err := m.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		want := []call{sc("stop", Unit), sc("start", Unit)}
+		if !reflect.DeepEqual(f.calls, want) {
+			t.Fatalf("calls = %v, want %v", f.calls, want)
+		}
+	})
+	t.Run("darwin", func(t *testing.T) {
+		m, f, _ := newMgr(t, "darwin")
+		if err := m.Install(); err != nil {
+			t.Fatal(err)
+		}
+		path, _ := m.Path()
+		f.calls = nil
+		if err := m.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		f.fail["launchctl print"] = true
+		if err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		want := []call{
+			lc("bootout", "gui/501/"+Label),
+			lc("print", "gui/501/"+Label),
+			lc("bootstrap", "gui/501", path),
+		}
+		if !reflect.DeepEqual(f.calls, want) {
+			t.Fatalf("calls = %v, want %v", f.calls, want)
+		}
+	})
+}
+
+func TestDarwinBootstrapRetry(t *testing.T) {
+	old := bootoutRetryDelay
+	bootoutRetryDelay = 0
+	t.Cleanup(func() { bootoutRetryDelay = old })
+
+	m, _, _ := newMgr(t, "darwin")
+	attempts := 0
+	m.Run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "launchctl" && len(args) > 0 && args[0] == "bootstrap" {
+			attempts++
+			if attempts < 3 {
+				return []byte("Bootstrap failed: 5: Input/output error"), errors.New("exit status 5")
+			}
+		}
+		return nil, nil
+	}
+	if err := m.Install(); err != nil {
+		t.Fatalf("Install failed after retries: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("bootstrap attempts = %d, want 3", attempts)
+	}
+}

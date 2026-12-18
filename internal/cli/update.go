@@ -47,8 +47,11 @@ type updateDeps struct {
 	// RestartLocal restarts the local service. It returns false, nil when no
 	// service is installed.
 	RestartLocal func() (bool, error)
-	// Upload sends one chunk of a binary to the daemon at addr.
+	// Upload sends one chunk of a binary to the daemon at addr (used by tests).
 	Upload func(ctx context.Context, addr string, p wire.InstallBinaryParams) (*wire.InstallBinaryResult, error)
+	// UploadAll streams a full binary over one RPC connection. When nil,
+	// updateRemote falls back to chunked calls via Upload.
+	UploadAll func(ctx context.Context, addr string, bin []byte, version string, onChunk func(sent, total int)) (*wire.InstallBinaryResult, error)
 
 	LocalHost string
 	Current   string
@@ -62,7 +65,7 @@ type updateDeps struct {
 func newUpdateCmd() *cobra.Command {
 	var o updateOptions
 	cmd := &cobra.Command{
-		Use:   "update [--version vX.Y.Z] [--hosts all|HOST,...] [--from-build] [--dry-run] [--yes]",
+		Use:   "update [--version vX.Y.Z] [--hosts all|HOST,...] [--skip-local] [--from-build] [--dry-run] [--yes]",
 		Short: "Install a new telepane on this machine and optionally the others",
 		Long: `Install a telepane release on this machine, and with --hosts on your other
 machines too, then restart their daemons.
@@ -136,6 +139,9 @@ func newUpdateDeps(cmd *cobra.Command, o updateOptions) (*updateDeps, error) {
 		},
 		Upload: func(ctx context.Context, addr string, p wire.InstallBinaryParams) (*wire.InstallBinaryResult, error) {
 			return rpcclient.InstallBinary(ctx, rpcOptions(addr), p)
+		},
+		UploadAll: func(ctx context.Context, addr string, bin []byte, version string, onChunk func(sent, total int)) (*wire.InstallBinaryResult, error) {
+			return rpcclient.InstallBinaryStream(ctx, rpcOptions(addr), bin, version, onChunk)
 		},
 		LocalHost: strings.ToLower(shortLocalHostname()),
 		Current:   Version,
@@ -257,9 +263,19 @@ func planTargets(d *updateDeps, o updateOptions, version string) ([]updateTarget
 	}
 	if o.Hosts != "all" {
 		var sel []fleet.HostFile
+		seen := map[string]bool{}
 		for name := range strings.SplitSeq(o.Hosts, ",") {
 			name = strings.TrimSpace(name)
 			if name == "" {
+				continue
+			}
+			key := strings.ToLower(name)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if strings.EqualFold(name, d.LocalHost) {
+				// Local is already included unless --skip-local was set.
 				continue
 			}
 			found := false
@@ -374,28 +390,41 @@ func updateRemote(ctx context.Context, d *updateDeps, t updateTarget, bin []byte
 	if len(bin) == 0 {
 		return errors.New("empty binary")
 	}
-	id := make([]byte, 8)
-	if _, err := rand.Read(id); err != nil {
-		return err
-	}
-	sum := sha256.Sum256(bin)
 	var res *wire.InstallBinaryResult
-	for off := 0; off < len(bin) || off == 0; {
-		end := min(off+wire.InstallChunkSize, len(bin))
-		p := wire.InstallBinaryParams{Upload: hex.EncodeToString(id), Offset: int64(off), Data: bin[off:end]}
-		if off == 0 {
-			p.Size, p.SHA256, p.Version = int64(len(bin)), sum[:], version
-		}
+	if d.UploadAll != nil {
 		var err error
-		res, err = d.Upload(ctx, t.Addr, p)
+		res, err = d.UploadAll(ctx, t.Addr, bin, version, func(sent, total int) {
+			fmt.Fprintf(d.Out, "%s: sent %d of %d bytes\n", t.Host, sent, total)
+		})
 		if err != nil {
 			if rpcclient.IsUnknownMethod(err) {
 				return errors.New("daemon too old to update remotely; update it by hand once")
 			}
 			return err
 		}
-		fmt.Fprintf(d.Out, "%s: sent %d of %d bytes\n", t.Host, end, len(bin))
-		off = end
+	} else {
+		id := make([]byte, 8)
+		if _, err := rand.Read(id); err != nil {
+			return err
+		}
+		sum := sha256.Sum256(bin)
+		for off := 0; off < len(bin) || off == 0; {
+			end := min(off+wire.InstallChunkSize, len(bin))
+			p := wire.InstallBinaryParams{Upload: hex.EncodeToString(id), Offset: int64(off), Data: bin[off:end]}
+			if off == 0 {
+				p.Size, p.SHA256, p.Version = int64(len(bin)), sum[:], version
+			}
+			var err error
+			res, err = d.Upload(ctx, t.Addr, p)
+			if err != nil {
+				if rpcclient.IsUnknownMethod(err) {
+					return errors.New("daemon too old to update remotely; update it by hand once")
+				}
+				return err
+			}
+			fmt.Fprintf(d.Out, "%s: sent %d of %d bytes\n", t.Host, end, len(bin))
+			off = end
+		}
 	}
 	switch {
 	case !res.Done:

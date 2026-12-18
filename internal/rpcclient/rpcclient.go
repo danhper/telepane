@@ -5,6 +5,9 @@ package rpcclient
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -175,6 +178,45 @@ func InstallBinary(ctx context.Context, o Options, p wire.InstallBinaryParams) (
 	var res wire.InstallBinaryResult
 	if err := Call(ctx, o, wire.MethodInstallBinary, p, &res); err != nil {
 		return nil, err
+	}
+	return &res, nil
+}
+
+// InstallBinaryStream uploads bin to the daemon in wire.InstallChunkSize
+// chunks over a single RPC connection. onChunk, if non-nil, is called after
+// each acknowledged chunk with the cumulative bytes sent and total size.
+func InstallBinaryStream(ctx context.Context, o Options, bin []byte, version string, onChunk func(sent, total int)) (*wire.InstallBinaryResult, error) {
+	if len(bin) == 0 {
+		return nil, errors.New("empty binary")
+	}
+	idBytes := make([]byte, 8)
+	if _, err := rand.Read(idBytes); err != nil {
+		return nil, err
+	}
+	uploadID := hex.EncodeToString(idBytes)
+	sum := sha256.Sum256(bin)
+
+	c, err := dial(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+
+	var res wire.InstallBinaryResult
+	for off := 0; off < len(bin); {
+		end := min(off+wire.InstallChunkSize, len(bin))
+		p := wire.InstallBinaryParams{Upload: uploadID, Offset: int64(off), Data: bin[off:end]}
+		if off == 0 {
+			p.Size, p.SHA256, p.Version = int64(len(bin)), sum[:], version
+		}
+		res = wire.InstallBinaryResult{}
+		if err := c.call(wire.MethodInstallBinary, p, &res); err != nil {
+			return nil, err
+		}
+		if onChunk != nil {
+			onChunk(end, len(bin))
+		}
+		off = end
 	}
 	return &res, nil
 }

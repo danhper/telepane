@@ -326,6 +326,15 @@ func TestUpdateHostSelection(t *testing.T) {
 	if err := runUpdate(context.Background(), r.d, updateOptions{DryRun: true, SkipLocal: true}); err == nil {
 		t.Error("--skip-local without --hosts accepted")
 	}
+	// Duplicate host names and the local host name in --hosts are accepted
+	// without duplicating targets.
+	r.out.Reset()
+	if err := runUpdate(context.Background(), r.d, updateOptions{DryRun: true, Hosts: "duvel,Duvel," + r.d.LocalHost}); err != nil {
+		t.Fatalf("dedup/local host: %v", err)
+	}
+	if got := strings.Count(r.out.String(), "duvel"); got != 1 {
+		t.Errorf("duvel appeared %d times in plan:\n%s", got, r.out)
+	}
 }
 
 func TestPrintHostsShowsPlatform(t *testing.T) {

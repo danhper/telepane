@@ -198,9 +198,10 @@ func (m *Manager) Install() error {
 	}
 
 	if m.GOOS == "darwin" {
-		// bootout first so that bootstrap does not fail on a loaded agent.
+		// bootout is asynchronous on macOS; if bootstrap races with teardown
+		// and fails, retry briefly before giving up.
 		_, _ = m.run("launchctl", "bootout", m.target())
-		if err := m.must("launchctl", "bootstrap", m.domain(), path); err != nil {
+		if err := m.bootstrapWithRetry(path); err != nil {
 			return err
 		}
 	} else {
@@ -254,6 +255,73 @@ func (m *Manager) Uninstall() error {
 		_, _ = m.run("systemctl", "--user", "daemon-reload")
 	}
 	return nil
+}
+
+// bootoutRetryDelay is the wait between retries when launchctl bootstrap races
+// with an asynchronous launchctl bootout. Variable so tests can shorten it.
+var bootoutRetryDelay = 200 * time.Millisecond
+
+func (m *Manager) bootstrapWithRetry(path string) error {
+	var err error
+	for attempt := range 6 {
+		if attempt > 0 {
+			time.Sleep(bootoutRetryDelay)
+		}
+		err = m.must("launchctl", "bootstrap", m.domain(), path)
+		if err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// Start starts the installed service.
+func (m *Manager) Start() error {
+	path, err := m.Path()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("service is not installed (%s); run `telepane service install` first", path)
+		}
+		return err
+	}
+	if m.GOOS == "linux" {
+		return m.must("systemctl", "--user", "start", Unit)
+	}
+	if _, printErr := m.run("launchctl", "print", m.target()); printErr != nil {
+		return m.must("launchctl", "bootstrap", m.domain(), path)
+	}
+	return m.must("launchctl", "kickstart", m.target())
+}
+
+// Stop stops the installed service without removing it.
+func (m *Manager) Stop() error {
+	path, err := m.Path()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("service is not installed (%s); run `telepane service install` first", path)
+		}
+		return err
+	}
+	if m.GOOS == "linux" {
+		return m.must("systemctl", "--user", "stop", Unit)
+	}
+	_, _ = m.run("launchctl", "bootout", m.target())
+	return nil
+}
+
+// LogPath returns the daemon log file path on macOS, or "" on Linux (where logs
+// live in the systemd user journal).
+func (m *Manager) LogPath() string {
+	if m.GOOS == "darwin" {
+		return filepath.Join(m.logDir(), "daemon.log")
+	}
+	return ""
 }
 
 // Restart restarts the installed service.
