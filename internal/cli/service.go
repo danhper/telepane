@@ -3,6 +3,10 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
@@ -54,6 +58,39 @@ installed it with, so install again after moving the binary.`,
 			},
 		},
 		&cobra.Command{
+			Use:   "start",
+			Short: "Start the installed service",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				m, err := newServiceManager(cmd)
+				if err != nil {
+					return err
+				}
+				if err := m.Start(); err != nil {
+					return err
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), "service started")
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:   "stop",
+			Short: "Stop the installed service",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				m, err := newServiceManager(cmd)
+				if err != nil {
+					return err
+				}
+				if err := m.Stop(); err != nil {
+					return err
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), "service stopped")
+				return nil
+			},
+		},
+		newServiceLogsCmd(),
+		&cobra.Command{
 			Use:   "restart",
 			Short: "Restart the installed service",
 			Args:  cobra.NoArgs,
@@ -100,6 +137,50 @@ installed it with, so install again after moving the binary.`,
 			},
 		},
 	)
+	return cmd
+}
+
+func newServiceLogsCmd() *cobra.Command {
+	var lines int
+	var follow bool
+	cmd := &cobra.Command{
+		Use:   "logs [-n LINES] [-f]",
+		Short: "Show recent logs from the background service",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			m, err := newServiceManager(cmd)
+			if err != nil {
+				return err
+			}
+			if lines <= 0 {
+				lines = 50
+			}
+			var c *exec.Cmd
+			if runtime.GOOS == "darwin" {
+				logPath := m.LogPath()
+				if _, err := os.Stat(logPath); err != nil {
+					return fmt.Errorf("no service log at %s: %w", logPath, err)
+				}
+				args := []string{"-n", strconv.Itoa(lines)}
+				if follow {
+					args = append(args, "-f")
+				}
+				args = append(args, logPath)
+				c = exec.CommandContext(cmd.Context(), "tail", args...)
+			} else {
+				args := []string{"--user", "-u", service.Unit, "-n", strconv.Itoa(lines), "--no-pager"}
+				if follow {
+					args = append(args, "-f")
+				}
+				c = exec.CommandContext(cmd.Context(), "journalctl", args...)
+			}
+			c.Stdout = cmd.OutOrStdout()
+			c.Stderr = cmd.ErrOrStderr()
+			return c.Run()
+		},
+	}
+	cmd.Flags().IntVarP(&lines, "lines", "n", 50, "number of lines to show")
+	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "follow log output")
 	return cmd
 }
 

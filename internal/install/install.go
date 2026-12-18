@@ -197,14 +197,17 @@ func Swap(src, dest string) error {
 	}
 	old := dest + ".old"
 	if _, err := os.Stat(dest); err == nil {
-		// A hard link keeps dest in place until the rename, so there is no
-		// moment without an executable. Copy when links are not possible.
-		_ = os.Remove(old)
-		if err := os.Link(dest, old); err != nil {
-			if err := copyFile(dest, old); err != nil {
-				_ = os.Remove(src)
-				return fmt.Errorf("keeping the previous binary: %w", err)
-			}
+		// Create the backup at a temp name first and rename it over old so an
+		// existing backup is never removed before the new one succeeds.
+		tmpOld, err := backupNextTo(dest)
+		if err != nil {
+			_ = os.Remove(src)
+			return fmt.Errorf("keeping the previous binary: %w", err)
+		}
+		if err := os.Rename(tmpOld, old); err != nil {
+			_ = os.Remove(tmpOld)
+			_ = os.Remove(src)
+			return fmt.Errorf("keeping the previous binary: %w", err)
 		}
 	}
 	if err := os.Rename(src, dest); err != nil {
@@ -213,6 +216,25 @@ func Swap(src, dest string) error {
 	}
 	syncDir(filepath.Dir(dest))
 	return nil
+}
+
+// backupNextTo hard-links (or copies) dest to a new temporary file in the same
+// directory and returns its path.
+func backupNextTo(dest string) (string, error) {
+	f, err := TempIn(dest)
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	_ = f.Close()
+	_ = os.Remove(tmp)
+	if err := os.Link(dest, tmp); err == nil {
+		return tmp, nil
+	}
+	if err := copyFile(dest, tmp); err != nil {
+		return "", err
+	}
+	return tmp, nil
 }
 
 func copyFile(from, to string) error {

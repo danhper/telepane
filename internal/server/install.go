@@ -8,6 +8,7 @@ import (
 	"hash"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/danhper/telepane/internal/install"
@@ -66,16 +67,26 @@ func (o InstallOptions) withDefaults() InstallOptions {
 }
 
 // underServiceManager reports whether this process was started by systemd or
-// launchd for the telepane service: systemd sets INVOCATION_ID for every unit
-// it starts, and launchd sets XPC_SERVICE_NAME to the agent's label.
+// launchd for the telepane service: on Linux, INVOCATION_ID alone can be
+// inherited by interactive shells inside a user slice, so we also verify that
+// this process's cgroup belongs to telepane.service; on macOS, launchd sets
+// XPC_SERVICE_NAME to the agent's label.
 func underServiceManager() bool {
 	switch runtime.GOOS {
 	case "linux":
-		return os.Getenv("INVOCATION_ID") != ""
+		cgroup, err := os.ReadFile("/proc/self/cgroup")
+		if err != nil {
+			return false
+		}
+		return isSystemdService(os.Getenv("INVOCATION_ID"), string(cgroup))
 	case "darwin":
 		return os.Getenv("XPC_SERVICE_NAME") == service.Label
 	}
 	return false
+}
+
+func isSystemdService(invocationID, cgroup string) bool {
+	return invocationID != "" && strings.Contains(cgroup, service.Unit)
 }
 
 // upload is the one binary upload in progress.

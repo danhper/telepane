@@ -146,3 +146,48 @@ func TestCapturePaneDaemonError(t *testing.T) {
 		t.Fatalf("rows = %q, err = %v", rows, err)
 	}
 }
+
+func TestInstallBinaryStreamReusesConn(t *testing.T) {
+	// fakeDaemon accepts only a single connection; sending a multi-chunk binary
+	// proves InstallBinaryStream reuses that connection across chunks.
+	bin := make([]byte, wire.InstallChunkSize+123)
+	for i := range bin {
+		bin[i] = byte(i)
+	}
+	var chunks int
+	addr := fakeDaemon(t, func(c *wire.Conn) {
+		h, err := wire.ReadHello(c)
+		if err != nil {
+			return
+		}
+		_ = wire.Accept(c, h, &wire.HelloAck{})
+		var received int64
+		for {
+			m, err := c.Read()
+			if err != nil {
+				return
+			}
+			req := m.(*wire.Request)
+			var p wire.InstallBinaryParams
+			_ = wire.Unmarshal(req.Params, &p)
+			chunks++
+			received += int64(len(p.Data))
+			done := received == int64(len(bin))
+			raw, _ := wire.Marshal(wire.InstallBinaryResult{Received: received, Done: done, Restarting: done})
+			_ = c.Write(&wire.Response{ID: req.ID, OK: true, Result: raw})
+			if done {
+				return
+			}
+		}
+	})
+	var progress []int
+	res, err := InstallBinaryStream(context.Background(), Options{Addr: addr, Host: "me"}, bin, "v9.0.0", func(sent, _ int) {
+		progress = append(progress, sent)
+	})
+	if err != nil || !res.Done || !res.Restarting {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+	if chunks != 2 || len(progress) != 2 || progress[1] != len(bin) {
+		t.Fatalf("chunks = %d, progress = %v", chunks, progress)
+	}
+}
