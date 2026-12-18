@@ -199,6 +199,8 @@ type Client struct {
 	Control  bool
 	Activity int64 // unix seconds of its last key
 	Session  string
+	// Window is the window the client is currently viewing.
+	Window string
 }
 
 // HostState is what the pin janitor looks at, read in one invocation.
@@ -207,7 +209,11 @@ type HostState struct {
 	PaneWindow map[string]string
 	// WindowSessions lists the sessions each window is linked into.
 	WindowSessions map[string][]string
-	Clients        []Client
+	// WindowPanes is how many panes each window currently holds.
+	WindowPanes map[string]int
+	// WindowZoomed reports whether each window is currently zoomed.
+	WindowZoomed map[string]bool
+	Clients      []Client
 	// Pins maps windows that carry the pin option to its raw value.
 	Pins map[string]string
 }
@@ -216,27 +222,62 @@ type HostState struct {
 func ReadHostState(ctx context.Context, r Runner) (*HostState, error) {
 	out, err := r.Run(ctx, cmdList(
 		[]string{"list-panes", "-a", "-F", "P|#{pane_id}|#{window_id}|#{session_id}"},
-		[]string{"list-clients", "-F", "C|#{client_control_mode}|#{client_activity}|#{session_id}"},
-		[]string{"list-windows", "-a", "-F", "W|#{window_id}|#{" + PinOption + "}"},
+		[]string{"list-clients", "-F", "C|#{client_control_mode}|#{client_activity}|#{session_id}|#{window_id}"},
+		[]string{"list-windows", "-a", "-F", "W|#{window_id}|#{window_zoomed_flag}|#{" + PinOption + "}"},
 	)...)
 	if err != nil {
 		return nil, err
 	}
-	h := &HostState{PaneWindow: map[string]string{}, WindowSessions: map[string][]string{}, Pins: map[string]string{}}
+	h := &HostState{
+		PaneWindow:     map[string]string{},
+		WindowSessions: map[string][]string{},
+		WindowPanes:    map[string]int{},
+		WindowZoomed:   map[string]bool{},
+		Pins:           map[string]string{},
+	}
+	seenPane := map[string]bool{}
 	for line := range strings.SplitSeq(out, "\n") {
-		f := strings.SplitN(line, "|", 4)
-		switch {
-		case f[0] == "P" && len(f) == 4:
-			h.PaneWindow[f[1]] = f[2]
-			if ss := h.WindowSessions[f[2]]; len(ss) == 0 || ss[len(ss)-1] != f[3] {
-				h.WindowSessions[f[2]] = append(ss, f[3])
+		kind, rest, ok := strings.Cut(line, "|")
+		if !ok {
+			continue
+		}
+		switch kind {
+		case "P":
+			f := strings.SplitN(rest, "|", 3)
+			if len(f) != 3 {
+				continue
 			}
-		case f[0] == "C" && len(f) == 4:
-			at, _ := strconv.ParseInt(f[2], 10, 64)
-			h.Clients = append(h.Clients, Client{Control: f[1] == "1", Activity: at, Session: f[3]})
-		case f[0] == "W" && len(f) >= 3:
-			if v := strings.Join(f[2:], "|"); v != "" {
-				h.Pins[f[1]] = v
+			paneID, winID, sessID := f[0], f[1], f[2]
+			h.PaneWindow[paneID] = winID
+			if !seenPane[paneID] {
+				seenPane[paneID] = true
+				h.WindowPanes[winID]++
+			}
+			if ss := h.WindowSessions[winID]; len(ss) == 0 || ss[len(ss)-1] != sessID {
+				h.WindowSessions[winID] = append(ss, sessID)
+			}
+		case "C":
+			f := strings.SplitN(rest, "|", 4)
+			if len(f) < 3 {
+				continue
+			}
+			at, _ := strconv.ParseInt(f[1], 10, 64)
+			var win string
+			if len(f) == 4 {
+				win = f[3]
+			}
+			h.Clients = append(h.Clients, Client{Control: f[0] == "1", Activity: at, Session: f[2], Window: win})
+		case "W":
+			f := strings.SplitN(rest, "|", 3)
+			if len(f) < 2 {
+				continue
+			}
+			winID := f[0]
+			if f[1] == "1" {
+				h.WindowZoomed[winID] = true
+			}
+			if len(f) == 3 && f[2] != "" {
+				h.Pins[winID] = f[2]
 			}
 		}
 	}
@@ -244,12 +285,12 @@ func ReadHostState(ctx context.Context, r Runner) (*HostState, error) {
 }
 
 // DeskActivity is the latest key time of a regular client attached to any
-// session the window is linked into, or 0.
+// session the window is linked into and viewing that window, or 0.
 func (h *HostState) DeskActivity(window string) int64 {
 	var at int64
 	for _, sess := range h.WindowSessions[window] {
 		for _, c := range h.Clients {
-			if !c.Control && c.Session == sess && c.Activity > at {
+			if !c.Control && c.Session == sess && (c.Window == "" || c.Window == window) && c.Activity > at {
 				at = c.Activity
 			}
 		}
