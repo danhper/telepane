@@ -26,8 +26,11 @@ type SubscriberOptions struct {
 	// Host is the peer's name, used for cache paths. It must come from
 	// Tailscale or the config, never from what the peer claims.
 	Host string
-	// Addr is the host:port to dial.
+	// Addr is the primary host:port to dial.
 	Addr string
+	// Addrs is an optional ordered list of host:port candidates to try (for
+	// example IPv4 then IPv6). When empty, Addr alone is used.
+	Addrs []string
 	// Self is our own host name, sent in Hello.
 	Self    string
 	Version string
@@ -134,12 +137,28 @@ func (s *Subscriber) markDown(reason string) {
 // session runs one connection until it fails. connected reports whether the
 // handshake succeeded.
 func (s *Subscriber) session(ctx context.Context) (connected bool, err error) {
-	dctx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
-	nc, err := s.o.Dial(dctx, s.o.Addr)
-	cancelDial()
+	addrs := s.o.Addrs
+	if len(addrs) == 0 {
+		addrs = []string{s.o.Addr}
+	}
+	var nc net.Conn
+	var dialed string
+	for _, a := range addrs {
+		dctx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
+		nc, err = s.o.Dial(dctx, a)
+		cancelDial()
+		if err == nil {
+			dialed = a
+			break
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+	}
 	if err != nil {
 		return false, err
 	}
+	s.hf.Addr = dialed
 	defer nc.Close()
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()

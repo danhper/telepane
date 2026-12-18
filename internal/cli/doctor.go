@@ -59,7 +59,9 @@ non-zero if any check failed; warnings do not fail it.`,
 			checks = append(checks, doctor.VersionSkew(Version, (&fleet.Cache{Dir: config.RuntimeDir()}).ReadHosts))
 			results := doctor.Run(cmd.Context(), checks)
 			if network != nil {
-				results = append(results, doctor.Peers(doctor.PeersOptions{Network: network, Port: cfg.Listen.Port})(cmd.Context())...)
+				results = append(results, doctor.Peers(doctor.PeersOptions{
+					Network: network, AllowTags: cfg.Peers.AllowTags, Port: cfg.Listen.Port,
+				})(cmd.Context())...)
 			}
 			if doctor.Print(cmd.OutOrStdout(), results) {
 				return errors.New("some checks failed")

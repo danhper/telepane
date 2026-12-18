@@ -43,12 +43,11 @@ func defaultLocalDaemonAddr(ctx context.Context, cfg *config.Config) (string, er
 	if err != nil {
 		return "", fmt.Errorf("cannot find this machine's tailnet address: %w", err)
 	}
-	for _, a := range self.Addrs {
-		if a.Is4() {
-			return net.JoinHostPort(a.String(), strconv.Itoa(cfg.Listen.Port)), nil
-		}
+	ip, ok := tailnet.PrimaryAddr(self.Addrs)
+	if !ok {
+		return "", errors.New("this machine has no tailnet address")
 	}
-	return "", errors.New("this machine has no tailnet IPv4 address")
+	return net.JoinHostPort(ip.String(), strconv.Itoa(cfg.Listen.Port)), nil
 }
 
 func newNotifyCmd() *cobra.Command {

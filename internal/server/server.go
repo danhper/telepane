@@ -280,6 +280,7 @@ func (s *Server) run(ctx context.Context) error {
 		Cache:    s.cache,
 		// Peers the daemon dials must pass the same identity rule as callers.
 		AllowLogins: s.o.Config.Peers.AllowUsers,
+		AllowTags:   s.o.Config.Peers.AllowTags,
 	})
 	var bg sync.WaitGroup
 	bctx, cancelBg := context.WithCancel(ctx)
@@ -369,15 +370,9 @@ func (s *Server) listen(ctx context.Context) (net.Listener, error) {
 	for attempt := 0; ; attempt++ {
 		addr := s.o.ListenAddr
 		if !explicit {
-			var ip netip.Addr
-			for _, a := range s.self.Addrs {
-				if a.Is4() {
-					ip = a
-					break
-				}
-			}
-			if !ip.IsValid() {
-				return nil, errors.New("this host has no tailnet IPv4 address")
+			ip, ok := tailnet.PrimaryAddr(s.self.Addrs)
+			if !ok {
+				return nil, errors.New("this host has no tailnet address")
 			}
 			addr = net.JoinHostPort(ip.String(), strconv.Itoa(s.o.Config.Listen.Port))
 		}
@@ -469,7 +464,7 @@ func (s *Server) handle(ctx context.Context, nc net.Conn) {
 			return
 		}
 		actx, cancel := context.WithTimeout(ctx, helloTimeout)
-		err := tailnet.Authorize(actx, s.lim.identities(s.o.Network), s.self, remote, s.o.Config.Peers.AllowUsers)
+		err := tailnet.Authorize(actx, s.lim.identities(s.o.Network), s.self, remote, s.o.Config.Peers.AllowUsers, s.o.Config.Peers.AllowTags)
 		cancel()
 		s.lim.endAuth()
 		if err != nil {

@@ -208,6 +208,7 @@ port = 29808
 discover = true              # find your machines through Tailscale
 hosts = []                   # extra machines, "name" or "name:port"
 allow_users = []             # other Tailscale logins allowed to connect
+allow_tags = []              # Tailscale tags (e.g. ["tag:dev"]) allowed to connect
 
 [inventory]
 options = ["@pane_role"]     # tmux user options to publish with each pane
