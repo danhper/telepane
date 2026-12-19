@@ -116,6 +116,7 @@ telepane open duvel:%12              # same, in its own local tmux window (or fo
 telepane new --host duvel --dir /home/me/src/api -- claude
 telepane kill duvel:%12
 telepane teleport --to duvel         # type in a pane: move it to duvel
+telepane teleport --popup            # pick the target in a tmux popup (for a keybinding)
 telepane teleport --to duvel orval:%12   # move another pane
 telepane capture --lines 5 duvel:%12   # print what a pane shows, as plain text
 telepane notify --title "Claude" "needs your permission"   # show it where you are
@@ -216,6 +217,21 @@ Nothing changes on either machine until both have said they can take the pane.
 on the target and must exist. A machine whose daemon is older than this feature
 is reported; run `telepane update`.
 
+For a tmux shortcut that defaults to one machine while letting you pick another,
+set `teleport.default_host` in the config and bind `--popup`:
+
+```tmux
+bind-key T run-shell -b "telepane teleport --popup"
+```
+
+The popup lists your hosts with the default pre-selected (press Enter to move
+there, or type/use arrow keys to pick another, Esc to cancel), closes on
+success, and stays open on failure so you can read the error. `--pick` runs the
+same chooser directly in the current terminal, and `--to HOST` pre-selects a
+host when combined with `--popup` or `--pick`. Invoking `teleport` on a local
+viewer pane moves the remote pane it shows, offering this machine first so the
+same shortcut can bring a pane back.
+
 When the pane's agent used the default configuration directory, the target
 puts the conversation in its own daemon's `CLAUDE_CONFIG_DIR` if that is set,
 and starts the agent with it. On macOS telepane cannot read another process's
@@ -302,6 +318,9 @@ image_paste_keys = ["ctrl+v"] # keys that paste an image from this machine; [] :
 route = "active"             # "active": the machine you used last; "local"; "all"
 away_after = "10m"           # nobody used any machine for this long: show it where it was raised
 # command = ["my-notifier", "{title}", "{body}"]   # instead of osascript / notify-send
+
+[teleport]
+# default_host = "duvel"     # default target for `telepane teleport` and first choice in --pick / --popup
 ```
 
 `telepane config` prints what is in effect. Restart the service after a change:

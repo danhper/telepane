@@ -1,11 +1,12 @@
 package tmuxtest
 
 import (
+	"bytes"
 	"context"
-	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/creack/pty"
 )
@@ -20,6 +21,8 @@ type Client struct {
 	cmd    *exec.Cmd
 	cancel context.CancelFunc
 	done   chan struct{}
+	mu     sync.Mutex
+	out    bytes.Buffer
 }
 
 // AttachClient attaches a regular client of the given terminal size to a
@@ -40,11 +43,29 @@ func (s *Server) AttachClient(session string, cols, rows int) *Client {
 	// tmux blocks when the terminal it draws on is not read.
 	go func() {
 		defer close(c.done)
-		_, _ = io.Copy(io.Discard, f)
+		buf := make([]byte, 4096)
+		for {
+			n, err := f.Read(buf)
+			if n > 0 {
+				c.mu.Lock()
+				_, _ = c.out.Write(buf[:n])
+				c.mu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
 	s.t.Cleanup(c.Close)
 	s.Eventually("regular client to attach", func() bool { return s.regularClients() > before })
 	return c
+}
+
+// Output returns the raw bytes tmux has drawn to this client's terminal so far.
+func (c *Client) Output() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.out.String()
 }
 
 func (s *Server) regularClients() int {

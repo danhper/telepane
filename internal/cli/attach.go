@@ -115,6 +115,21 @@ func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollbac
 	if err := clipboardOptions(&o, cfg.Viewer); err != nil {
 		return err
 	}
+	// Mark the local tmux pane with the remote target while attached so that
+	// commands like `telepane teleport` know which remote pane it shows.
+	if local, ok, err := localTmuxFromEnv(); err == nil && ok {
+		if tmuxPane := os.Getenv("TMUX_PANE"); tmuxPane != "" {
+			key := canonicalTarget(host, addr, pane)
+			setCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, _ = local.target.Run(setCtx, "set-option", "-p", "-t", tmuxPane, targetOption, key)
+			cancel()
+			defer func() {
+				cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, _ = local.target.Run(cleanCtx, "set-option", "-pu", "-t", tmuxPane, targetOption)
+			}()
+		}
+	}
 	msg, err := viewer.Run(ctx, o)
 	if err != nil {
 		return err

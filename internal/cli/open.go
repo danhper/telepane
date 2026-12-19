@@ -271,21 +271,31 @@ func (l *localTmux) focus(ctx context.Context, session, win string) error {
 // invokingClient picks the client of session that was most recently active:
 // the one whose keypress ran this command.
 func (l *localTmux) invokingClient(ctx context.Context, session string) (string, error) {
-	out, err := l.target.Run(ctx, "list-clients", "-t", session, "-F",
-		"#{client_control_mode} #{client_activity} #{client_name}")
-	if err != nil {
-		return "", err
+	c, _, err := l.invokingClientPane(ctx, session)
+	return c, err
+}
+
+// invokingClientPane returns the most recently active regular client and its
+// active pane. An empty session searches every session on the server.
+func (l *localTmux) invokingClientPane(ctx context.Context, session string) (client, pane string, err error) {
+	args := []string{"list-clients"}
+	if session != "" {
+		args = append(args, "-t", session)
 	}
-	var best string
+	args = append(args, "-F", "#{client_control_mode}\t#{client_activity}\t#{client_name}\t#{pane_id}")
+	out, err := l.target.Run(ctx, args...)
+	if err != nil {
+		return "", "", err
+	}
 	var bestT int64 = -1
 	for line := range strings.SplitSeq(out, "\n") {
-		f := strings.SplitN(line, " ", 3)
-		if len(f) != 3 || f[0] != "0" {
+		f := strings.SplitN(line, "\t", 4)
+		if len(f) != 4 || f[0] != "0" {
 			continue
 		}
 		if t, err := strconv.ParseInt(f[1], 10, 64); err == nil && t > bestT {
-			bestT, best = t, f[2]
+			bestT, client, pane = t, f[2], f[3]
 		}
 	}
-	return best, nil
+	return client, pane, nil
 }

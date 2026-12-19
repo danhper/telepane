@@ -32,6 +32,7 @@ type Config struct {
 	Mirror    []Mirror  `toml:"mirror"`
 	Viewer    Viewer    `toml:"viewer"`
 	Notify    Notify    `toml:"notify"`
+	Teleport  Teleport  `toml:"teleport"`
 }
 
 // Listen configures the daemon's listener.
@@ -150,6 +151,13 @@ func (n Notify) Away() time.Duration {
 	return d
 }
 
+// Teleport configures `telepane teleport` on this machine.
+type Teleport struct {
+	// DefaultHost is the host used when `telepane teleport` is run without
+	// --to, and the host pre-selected in `--pick` and `--popup`.
+	DefaultHost string `toml:"default_host"`
+}
+
 // DefaultScrollback is Viewer.Scrollback when the config does not set it.
 const DefaultScrollback = 10_000
 
@@ -227,6 +235,11 @@ func (c *Config) validate() error {
 	}
 	if len(c.Notify.Command) > 0 && c.Notify.Command[0] == "" {
 		return errors.New("notify.command starts with an empty program name")
+	}
+	if h := c.Teleport.DefaultHost; h != "" {
+		if strings.ContainsFunc(h, func(r rune) bool { return r <= 0x20 || r == 0x7f || r == ':' }) {
+			return fmt.Errorf("teleport.default_host %q must be a host name without spaces or a port", h)
+		}
 	}
 	for _, tag := range c.Peers.AllowTags {
 		if !strings.HasPrefix(tag, "tag:") || len(tag) <= len("tag:") {

@@ -170,3 +170,29 @@ func TestNotify(t *testing.T) {
 		}
 	}
 }
+
+func TestTeleportConfig(t *testing.T) {
+	cfg, err := Load(write(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Teleport.DefaultHost != "" {
+		t.Fatalf("default_host = %q, want empty", cfg.Teleport.DefaultHost)
+	}
+	cfg, err = Load(write(t, "[teleport]\ndefault_host = \"duvel\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Teleport.DefaultHost != "duvel" {
+		t.Fatalf("default_host = %q, want duvel", cfg.Teleport.DefaultHost)
+	}
+	for _, bad := range []string{
+		"[teleport]\ndefault_host = \"duvel:29808\"\n",
+		"[teleport]\ndefault_host = \"duvel box\"\n",
+		"[teleport]\ndefault_host = \"duvel\\n\"\n",
+	} {
+		if _, err := Load(write(t, bad)); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}

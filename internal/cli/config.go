@@ -53,6 +53,9 @@ func newConfigCmd() *cobra.Command {
 			} else {
 				fmt.Fprintf(out, "scrollback:   off\n")
 			}
+			if h := cfg.Teleport.DefaultHost; h != "" {
+				fmt.Fprintf(out, "teleport:     %s\n", h)
+			}
 			return nil
 		},
 	}
