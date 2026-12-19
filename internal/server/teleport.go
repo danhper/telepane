@@ -805,6 +805,24 @@ func (s *Server) teleportFinish(ctx context.Context, p wire.TeleportFinishParams
 		args = append(args, "--addr", p.ViewerAddr)
 	}
 	args = append(args, "--", p.Viewer)
-	_, err = s.o.Target.Run(ctx, args...)
-	return err
+	if _, err = s.o.Target.Run(ctx, args...); err != nil {
+		return err
+	}
+	// Mark the pane as a viewer so that another teleport (and notifications)
+	// can find the remote pane it shows, even before the viewer starts.
+	if key := viewerTargetKey(p.Viewer, p.ViewerAddr); key != "" {
+		_, _ = s.o.Target.Run(ctx, "set-option", "-p", "-t", p.Pane, "@telepane_target", key)
+	}
+	return nil
+}
+
+// viewerTargetKey is the @telepane_target value for a respawned viewer pane.
+func viewerTargetKey(viewer, addr string) string {
+	if i := strings.LastIndexByte(viewer, ':'); i > 0 {
+		return strings.ToLower(viewer[:i]) + viewer[i:]
+	}
+	if addr != "" && viewer != "" {
+		return addr + ":" + viewer
+	}
+	return ""
 }

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/danhper/telepane/internal/fleet"
 	"github.com/danhper/telepane/internal/rpcclient"
 	"github.com/danhper/telepane/internal/tmuxtest"
 	"github.com/danhper/telepane/internal/wire"
@@ -1179,4 +1180,157 @@ func TestTeleportMissingSession(t *testing.T) {
 		t.Fatalf("the target work tree changed:\n%s", got)
 	}
 	w.src.answers(pane, "SRC")
+}
+
+// setupLocalFleet configures w.cfg and the host caches on both the client and
+// the source daemon so that `telepane teleport` can reach both daemons by name
+// without Tailscale or explicit --addr / --to-addr flags.
+func (w *world) setupLocalFleet(defaultHost string) {
+	w.t.Helper()
+	cfgBody := "[listen]\naddr = \"127.0.0.1\"\nport = " + strconv.Itoa(w.src.d.port) + "\n"
+	if defaultHost != "" {
+		cfgBody += "\n[teleport]\ndefault_host = " + strconv.Quote(defaultHost) + "\n"
+	}
+	writeFile(w.t, w.cfg, cfgBody)
+	hf := &fleet.HostFile{Host: "bravo", Addr: w.dst.d.addr(), Connected: true}
+	for _, dir := range []string{w.rt, w.src.d.rt} {
+		if err := (&fleet.Cache{Dir: dir}).WriteHost(hf); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
+func TestTeleportDefaultHostAndViewerRoundTrip(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupLocalFleet("bravo")
+
+	srcDir := filepath.Join(w.src.home, "roundtrip")
+	dstDir := filepath.Join(w.dst.home, "roundtrip")
+	w.mkdir(srcDir)
+	w.mkdir(dstDir)
+
+	pane := w.src.shellPaneReady(srcDir)
+	c := w.src.srv.AttachClient("main", 80, 24)
+	_ = c
+	win := w.src.srv.Display(pane, "#{window_id}")
+	w.src.srv.Run("select-window", "-t", win)
+
+	// Move local pane using teleport.default_host (no --to, no --addr).
+	runInLocalTmux := func(args ...string) result {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, telepaneBin, append([]string{"teleport"}, args...)...)
+		cmd.Env = append(w.clientEnv(), "TMUX="+w.src.srv.Target.SocketPath+",1,0")
+		var so, se bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &so, &se
+		err := cmd.Run()
+		r := result{stdout: strings.TrimSpace(so.String()), stderr: se.String()}
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				r.code = ee.ExitCode()
+			} else {
+				t.Fatal(err)
+			}
+		}
+		return r
+	}
+
+	r := runInLocalTmux(pane)
+	if r.code != 0 {
+		t.Fatalf("default-host teleport failed: %s", r)
+	}
+	remoteHost, remotePane, ok := strings.Cut(r.stdout, ":")
+	if !ok || remoteHost != "bravo" || !paneRe.MatchString(remotePane) {
+		t.Fatalf("unexpected stdout %q, want bravo:%%N", r.stdout)
+	}
+	w.dst.answers(remotePane, "REMOTE")
+
+	// The local pane became a viewer with @telepane_target set to bravo:%N.
+	w.src.srv.Eventually("viewer @telepane_target to be set", func() bool {
+		out, err := w.src.srv.TryRun("show-options", "-p", "-v", "-t", pane, "@telepane_target")
+		return err == nil && strings.TrimSpace(out) == "bravo:"+remotePane
+	})
+
+	// Teleport the local viewer pane back to this machine by naming the local
+	// pane ID (as a tmux keybinding passing #{pane_id} does).
+	localHost, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localHost, _, _ = strings.Cut(localHost, ".")
+
+	r2 := runInLocalTmux("--to", localHost, pane)
+	if r2.code != 0 {
+		t.Fatalf("round-trip teleport failed: %s", r2)
+	}
+	_, backPane, ok := strings.Cut(r2.stdout, ":")
+	if !ok || !paneRe.MatchString(backPane) {
+		t.Fatalf("unexpected round-trip stdout %q", r2.stdout)
+	}
+	w.src.answers(backPane, "BACK")
+	if got := w.src.srv.Display(backPane, "#{pane_current_path}"); got != srcDir {
+		t.Fatalf("restored cwd = %q, want %q", got, srcDir)
+	}
+	// The remote pane was killed and the restored local window was focused.
+	w.dst.srv.Eventually("remote pane to be killed", func() bool { return !w.dst.hasPane(remotePane) })
+	backWin := w.src.srv.Display(backPane, "#{window_id}")
+	w.src.srv.Eventually("restored local window to be focused", func() bool {
+		return strings.TrimSpace(w.src.srv.Run("list-clients", "-F", "#{window_id}")) == backWin
+	})
+}
+
+func TestTeleportPopupEndToEnd(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupLocalFleet("bravo")
+
+	srcDir := filepath.Join(w.src.home, "popwork")
+	dstDir := filepath.Join(w.dst.home, "popwork")
+	w.mkdir(srcDir)
+	w.mkdir(dstDir)
+
+	pane := w.src.shellPaneReady(srcDir)
+	win := w.src.srv.Display(pane, "#{window_id}")
+	w.src.srv.Run("select-window", "-t", win)
+	client := w.src.srv.AttachClient("main", 80, 24)
+	w.src.srv.Eventually("client showing shell pane", func() bool {
+		return strings.TrimSpace(w.src.srv.Run("list-clients", "-F", "#{pane_id}")) == pane
+	})
+
+	// Launch `telepane teleport --popup` with TMUX set and no TMUX_PANE,
+	// matching `bind-key T run-shell -b "telepane teleport --popup"`.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, telepaneBin, "teleport", "--popup")
+	cmd.Env = append(w.clientEnv(), "TMUX="+w.src.srv.Target.SocketPath+",1,0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("teleport --popup: %v\n%s", err, out)
+	}
+
+	// Wait for the popup picker to draw on the client's terminal, then press
+	// Enter to accept the pre-selected default host (bravo).
+	w.src.srv.Eventually("popup picker to render", func() bool {
+		out := client.Output()
+		return strings.Contains(out, "bravo") && strings.Contains(out, "default")
+	})
+	client.Type("\r")
+
+	// The remote machine receives the shell pane and the local pane turns into
+	// a viewer pointing at it.
+	var remoteTarget string
+	w.src.srv.Eventually("pane to teleport via popup", func() bool {
+		out, err := w.src.srv.TryRun("show-options", "-p", "-v", "-t", pane, "@telepane_target")
+		if err == nil && strings.HasPrefix(strings.TrimSpace(out), "bravo:%") {
+			remoteTarget = strings.TrimSpace(out)
+			return true
+		}
+		return false
+	})
+	_, remotePane, _ := strings.Cut(remoteTarget, ":")
+	w.dst.answers(remotePane, "POPUP")
+	if got := w.dst.srv.Display(remotePane, "#{pane_current_path}"); got != dstDir {
+		t.Fatalf("remote cwd = %q, want %q", got, dstDir)
+	}
 }

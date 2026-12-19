@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/danhper/telepane/internal/config"
+	"github.com/danhper/telepane/internal/fleet"
 	"github.com/danhper/telepane/internal/rpcclient"
 	"github.com/danhper/telepane/internal/wire"
 )
@@ -25,16 +28,27 @@ type teleportFlags struct {
 	to, toAddr, addr, dir, session   string
 	keep, closeSource, force, noOpen bool
 	noHistory, replaceSession        bool
+	pick, popup                      bool
 }
 
 func newTeleportCmd() *cobra.Command {
 	var f teleportFlags
 	cmd := &cobra.Command{
-		Use:   "teleport --to HOST [--dir DIR] [--session SESSION] [--keep | --close] [--force] [--replace-session] [--no-history] [--no-open] [TARGET]",
+		Use:   "teleport [--to HOST | --pick | --popup] [--dir DIR] [--session SESSION] [--keep | --close] [--force] [--replace-session] [--no-history] [--no-open] [TARGET]",
 		Short: "Move what runs in a pane to another machine",
 		Long: `Recreate the program of the pane TARGET (HOST:PANE, or PANE for a pane of this
-machine; the pane the command is typed in when omitted) in a new tmux window
-on HOST, and print the new pane as HOST:%N.
+machine; the current pane when omitted) in a new tmux window on HOST, and print
+the new pane as HOST:%N.
+
+When TARGET is a local pane showing a remote pane (opened by 'telepane open',
+'telepane attach', or a previous teleport), the remote pane it shows is moved
+instead.
+
+With --pick, choose HOST interactively; with --popup, open a tmux popup on the
+active client to choose HOST (meant for a tmux keybinding such as
+'bind-key T run-shell -b "telepane teleport --popup"'). Without --to,
+teleport.default_host in the config is used, or pre-selected first in --pick
+and --popup (unless --to names another host to pre-select).
 
 Two kinds of pane can be moved: a shell that waits at its prompt, and Claude
 Code. A shell starts again in the same directory with its scrollback. Claude
@@ -50,8 +64,8 @@ copied.
 
 A pane of this machine then becomes a viewer of the new pane, so it stays
 where it is on screen. A pane of another machine is killed and the new one is
-opened here as 'telepane open' does. --close kills the pane in both cases,
---keep leaves it as it is.
+opened here as 'telepane open' does (or focused when moved to this machine).
+--close kills the pane in both cases, --keep leaves it as it is.
 
 A pane is not moved while its agent is working, or while it has other
 programs in it (background or suspended jobs), which would die with it:
@@ -66,7 +80,7 @@ left running next to its copy.`,
 			return runTeleport(cmd, target, f)
 		},
 	}
-	cmd.Flags().StringVar(&f.to, "to", "", "the machine to move the pane to")
+	cmd.Flags().StringVar(&f.to, "to", "", "the machine to move the pane to (or pre-select with --pick / --popup)")
 	cmd.Flags().StringVar(&f.toAddr, "to-addr", "", "address HOST:PORT of the daemon to move the pane to")
 	cmd.Flags().StringVar(&f.addr, "addr", "", "address HOST:PORT of the daemon that has the pane; with a TARGET that names no host, of this machine's daemon")
 	cmd.Flags().StringVar(&f.dir, "dir", "", "absolute directory on HOST that stands for the pane's directory")
@@ -77,12 +91,21 @@ left running next to its copy.`,
 	cmd.Flags().BoolVar(&f.replaceSession, "replace-session", false, "replace the agent's conversation on HOST when it differs from the pane's")
 	cmd.Flags().BoolVar(&f.noHistory, "no-history", false, "leave the scrollback behind")
 	cmd.Flags().BoolVar(&f.noOpen, "no-open", false, "do not open the new pane here")
+	cmd.Flags().BoolVar(&f.pick, "pick", false, "choose the target machine interactively")
+	cmd.Flags().BoolVar(&f.popup, "popup", false, "open a tmux popup to choose the target machine")
 	return cmd
 }
 
 // teleportSource is the pane to move and how to reach its daemon.
 type teleportSource struct {
 	addr, pane string
+	// host is the short name of the machine that owns pane, when known.
+	host string
+	// label names the pane for status messages and the host picker.
+	label string
+	// viewerPane is the local tmux pane id when target resolved through a
+	// viewer pane's @telepane_target.
+	viewerPane string
 	// local reports that the pane is on this machine.
 	local bool
 	// self reports that this command runs in the pane.
@@ -95,6 +118,13 @@ func resolveTeleportSource(ctx context.Context, target string, f teleportFlags) 
 	switch {
 	case target == "":
 		if src.pane = os.Getenv("TMUX_PANE"); src.pane == "" {
+			if local, ok, err := localTmuxFromEnv(); err == nil && ok {
+				if _, pane, err := local.invokingClientPane(ctx, ""); err == nil && pane != "" {
+					src.pane = pane
+				}
+			}
+		}
+		if src.pane == "" {
 			return nil, errors.New("not inside tmux: name the pane to move, as HOST:PANE")
 		}
 	case !strings.Contains(target, ":"):
@@ -108,30 +138,93 @@ func resolveTeleportSource(ctx context.Context, target string, f teleportFlags) 
 			return nil, err
 		}
 	}
+
+	// If a local pane is a telepane viewer, teleport the remote pane it shows.
+	if host == "" && f.addr == "" {
+		if vt := resolveViewerTarget(ctx, src.pane); vt != "" {
+			if vHost, vPane, err := parseTarget(vt, false); err == nil {
+				src.viewerPane = src.pane
+				src.pane = vPane
+				if _, _, splitErr := net.SplitHostPort(vHost); splitErr == nil {
+					src.addr = vHost
+					src.label = vt
+				} else {
+					host = vHost
+					src.label = strings.ToLower(vHost) + ":" + vPane
+				}
+			}
+		}
+	}
+
 	// A target without a host is a pane of this machine, and --addr then
 	// says where this machine's daemon listens. A named host is this machine
 	// when it has its name, or its daemon's address: the OS host name and the
 	// tailnet name can differ.
-	src.local = host == "" || strings.EqualFold(host, shortLocalHostname())
 	switch {
-	case f.addr != "":
-		src.addr = f.addr
-	case host == "":
-		var err error
-		if src.addr, err = thisDaemonAddr(ctx); err != nil {
-			return nil, err
-		}
-	default:
-		var err error
-		if src.addr, err = daemonAddr("", host); err != nil {
-			return nil, err
-		}
+	case src.addr != "":
 		if here, err := thisDaemonAddr(ctx); err == nil && here == src.addr {
 			src.local = true
 		}
+	default:
+		src.local = host == "" || strings.EqualFold(host, shortLocalHostname())
+		switch {
+		case f.addr != "":
+			src.addr = f.addr
+		case host == "":
+			var err error
+			if src.addr, err = thisDaemonAddr(ctx); err != nil {
+				return nil, err
+			}
+		default:
+			var err error
+			if src.addr, err = daemonAddr("", host); err != nil {
+				return nil, err
+			}
+			if here, err := thisDaemonAddr(ctx); err == nil && here == src.addr {
+				src.local = true
+			}
+		}
 	}
-	src.self = src.local && src.pane == os.Getenv("TMUX_PANE")
+	if src.local {
+		src.host = shortLocalHostname()
+	} else {
+		src.host = host
+	}
+	if src.label == "" {
+		if host != "" {
+			src.label = strings.ToLower(host) + ":" + src.pane
+		} else {
+			src.label = src.pane
+		}
+	}
+	src.self = src.local && src.viewerPane == "" && src.pane == os.Getenv("TMUX_PANE")
 	return src, nil
+}
+
+// resolveViewerTarget returns the remote target (HOST:%N or ADDR:%N) shown by
+// local tmux pane, or "" when pane is not a viewer. It checks the pane-level
+// @telepane_target first and falls back to the window option only when the
+// window holds a single pane, so a local split next to a viewer is never
+// mistaken for one.
+func resolveViewerTarget(ctx context.Context, pane string) string {
+	local, ok, err := localTmuxFromEnv()
+	if err != nil || !ok {
+		return ""
+	}
+	if out, err := local.target.Run(ctx, "show-options", "-p", "-v", "-t", pane, targetOption); err == nil {
+		if v := strings.TrimSpace(out); v != "" {
+			return v
+		}
+	}
+	out, err := local.target.Run(ctx, "display-message", "-p", "-t", pane, "#{window_panes}\t#{"+targetOption+"}")
+	if err != nil {
+		return ""
+	}
+	n, v, ok := strings.Cut(out, "\t")
+	if ok && n == "1" {
+		return strings.TrimSpace(v)
+	}
+	return ""
 }
 
 // thisDaemonAddr is the address of this machine's own daemon.
@@ -146,20 +239,65 @@ func thisDaemonAddr(ctx context.Context) (string, error) {
 func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	ctx := cmd.Context()
 	switch {
-	case f.to == "" && f.toAddr == "":
-		return errors.New("--to is required")
+	case f.popup && f.toAddr != "":
+		return errors.New("--popup cannot be used with --to-addr")
+	case f.pick && f.toAddr != "":
+		return errors.New("--pick cannot be used with --to-addr")
 	case f.keep && f.closeSource:
 		return errors.New("--keep and --close exclude each other")
 	case f.dir != "" && !filepath.IsAbs(f.dir):
 		return fmt.Errorf("--dir %q must be an absolute path on the target", f.dir)
 	}
+	if f.popup {
+		return runTeleportPopup(ctx, target, f)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if !f.pick && f.to == "" && f.toAddr == "" {
+		if cfg.Teleport.DefaultHost != "" {
+			f.to = cfg.Teleport.DefaultHost
+		} else {
+			return errors.New("--to is required (or set teleport.default_host in the config, or use --pick / --popup)")
+		}
+	}
 	src, err := resolveTeleportSource(ctx, target, f)
 	if err != nil {
 		return err
 	}
-	toAddr, err := daemonAddr(f.toAddr, f.to)
-	if err != nil {
-		return err
+	say := func(format string, a ...any) { fmt.Fprintf(cmd.ErrOrStderr(), "telepane: "+format+"\n", a...) }
+	if f.pick {
+		preferred := f.to
+		if preferred == "" {
+			preferred = cfg.Teleport.DefaultHost
+		}
+		cached, _ := (&fleet.Cache{Dir: config.RuntimeDir()}).ReadHosts()
+		choices := teleportHostChoices(src.host, src.addr, shortLocalHostname(), preferred, cached)
+		if len(choices) == 0 {
+			return errors.New("no other hosts available (is the daemon running? see 'telepane hosts')")
+		}
+		chosen, ok, err := pickTeleportHost(cmd.InOrStdin(), cmd.ErrOrStderr(), src.label, choices)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		f.to = chosen
+		say("moving %s to %s...", src.label, f.to)
+	}
+	toLocal := f.toAddr == "" && strings.EqualFold(f.to, shortLocalHostname())
+	var toAddr string
+	if toLocal {
+		if here, err := thisDaemonAddr(ctx); err == nil {
+			toAddr = here
+		}
+	}
+	if toAddr == "" {
+		if toAddr, err = daemonAddr(f.toAddr, f.to); err != nil {
+			return err
+		}
 	}
 	if toAddr == src.addr {
 		return errors.New("the pane is already on that machine")
@@ -168,7 +306,6 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	if toName == "" {
 		toName = toAddr
 	}
-	say := func(format string, a ...any) { fmt.Fprintf(cmd.ErrOrStderr(), "telepane: "+format+"\n", a...) }
 
 	from, err := rpcclient.Dial(ctx, rpcOptions(src.addr))
 	if err != nil {
@@ -186,9 +323,10 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	if from.RemoteAddr() == to.RemoteAddr() {
 		return errors.New("the pane is already on that machine")
 	}
-	toLocal := strings.EqualFold(f.to, shortLocalHostname())
-	if here, err := thisDaemonAddr(ctx); err == nil && here == toAddr {
-		toLocal = true
+	if !toLocal {
+		if here, err := thisDaemonAddr(ctx); err == nil && here == toAddr {
+			toLocal = true
+		}
 	}
 
 	// Nothing changes anywhere until both sides have said they can do it.
@@ -264,12 +402,25 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	default:
 		fin.Pane = src.pane
 	}
+	// Capture the local session before teleportFinish kills a remote pane
+	// (which closes its local viewer window and invalidates src.viewerPane).
+	var localTmux *localTmux
+	if l, ok, err := localTmuxFromEnv(); err == nil && ok {
+		localTmux = l
+		if src.viewerPane != "" {
+			if sess, err := l.target.Run(ctx, "display-message", "-p", "-t", src.viewerPane, "#{session_id}"); err == nil && strings.HasPrefix(sess, "$") {
+				l.session = sess
+			}
+		} else if sess := l.resolveSession(ctx); sess != "" {
+			l.session = sess
+		}
+	}
 	// Killing the pane this command runs in kills the command: what is to
 	// happen after that has to happen before.
 	opened := false
 	if src.self && fin.Pane != "" && !viewer && !f.noOpen && !toLocal {
-		if local, ok, err := localTmuxFromEnv(); err == nil && ok {
-			_, _ = openWindow(ctx, local, newTarget, f.toAddr, "", true)
+		if localTmux != nil {
+			_, _ = openWindow(ctx, localTmux, newTarget, f.toAddr, "", true)
 			opened = true
 		}
 	}
@@ -280,14 +431,17 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 		drop(from)
 		return fmt.Errorf("the pane was recreated on %s as %s, and the old one was not closed: %w", toName, newTarget, err)
 	}
+	if toLocal && !f.noOpen && win.Window != "" && localTmux != nil {
+		_ = localTmux.focus(ctx, localTmux.session, win.Window)
+		return nil
+	}
 	if viewer || opened || f.noOpen || toLocal || f.keep && src.local {
 		return nil
 	}
-	local, ok, err := localTmuxFromEnv()
-	if err != nil || !ok {
-		return err
+	if localTmux == nil {
+		return nil
 	}
-	_, err = openWindow(ctx, local, newTarget, f.toAddr, "", true)
+	_, err = openWindow(ctx, localTmux, newTarget, f.toAddr, "", true)
 	return err
 }
 

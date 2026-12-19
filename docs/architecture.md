@@ -538,6 +538,17 @@ for files and changes anything. Every step that can fail for a reason the user
 can fix (a program that cannot be moved, a missing clone, a dirty tree, a busy
 agent) is in `inspect` or `prepare`, which change nothing.
 
+**Viewer panes and interactive selection.** Both `attach` and `teleport-finish`
+(when respawning a pane as a viewer) record `@telepane_target` as a pane option
+(`set-option -p`), and `open` records it on the window. When `teleport` is given
+a local pane id (or runs on the active pane), it checks that pane option first —
+falling back to the window option only when the window holds one pane so a local
+split is not mistaken for a viewer — and teleports the remote pane it shows.
+`--pick` runs a raw-terminal host chooser over the fleet cache; `--popup`
+launches `--pick` in a `tmux display-popup -EE -k` via `run-shell -b -C` so the
+caller returns immediately without occupying the pane's foreground and the popup
+closes automatically on success or cancellation while staying open on error.
+
 ### What runs in the pane
 
 `program.List` runs `ps -ww -o pid= -o ppid= -o pgid= -o tpgid= -o args= -t
