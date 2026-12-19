@@ -1,5 +1,6 @@
 // Package program works out what runs in the foreground of a tmux pane and
-// finds Claude Code session transcripts, so a pane can be recreated elsewhere.
+// finds coding agent sessions (Claude Code, Codex, Antigravity), so a pane can
+// be recreated elsewhere.
 package program
 
 import (
@@ -98,7 +99,14 @@ type Kind string
 const (
 	KindShell  Kind = "shell"
 	KindClaude Kind = "claude"
+	KindCodex  Kind = "codex"
+	KindAgy    Kind = "agy"
 )
+
+// IsAgent reports whether k is a supported coding agent rather than a shell.
+func (k Kind) IsAgent() bool {
+	return k == KindClaude || k == KindCodex || k == KindAgy
+}
 
 // Program is what runs in the foreground of a pane.
 type Program struct {
@@ -143,10 +151,17 @@ func classify(args string) (Kind, string) {
 		return KindShell, name
 	case name == "claude":
 		return KindClaude, name
+	case name == "codex":
+		return KindCodex, name
+	case name == "antigravity" || name == "agy":
+		return KindAgy, "agy"
 	case (name == "node" || name == "bun") && len(toks) > 1:
-		// npm installs run claude as "node .../claude" or via its package path.
-		if path.Base(toks[1]) == "claude" || strings.Contains(toks[1], "/@anthropic-ai/claude-code/") {
+		// npm installs run agents as "node .../claude" or via their package path.
+		switch {
+		case path.Base(toks[1]) == "claude" || strings.Contains(toks[1], "/@anthropic-ai/claude-code/"):
 			return KindClaude, "claude"
+		case path.Base(toks[1]) == "codex" || strings.Contains(toks[1], "/@openai/codex/"):
+			return KindCodex, "codex"
 		}
 	}
 	return "", name
@@ -195,10 +210,10 @@ func Detect(procs []Proc, panePID, ignorePID int) (*Program, error) {
 			ancestors := ancestorsOf(byPID, self)
 			// Agents run tools in their own process group, so the group
 			// condition is waived when an ancestor is the foreground owner or
-			// claude.
+			// a supported agent.
 			applies := self.PGID == tpgid
 			for _, a := range ancestors {
-				if k, _ := classify(a.Args); a.PGID == tpgid || k == KindClaude {
+				if k, _ := classify(a.Args); a.PGID == tpgid || k.IsAgent() {
 					applies = true
 				}
 			}
@@ -208,10 +223,10 @@ func Detect(procs []Proc, panePID, ignorePID int) (*Program, error) {
 					return nil, fmt.Errorf("parent process %d of telepane not found", self.PPID)
 				}
 				owner = parent
-				// A claude further up owns the pane: telepane runs in one of
+				// An agent further up owns the pane: telepane runs in one of
 				// its tools.
 				for _, a := range ancestors {
-					if k, _ := classify(a.Args); k == KindClaude {
+					if k, _ := classify(a.Args); k.IsAgent() {
 						owner = a
 						break
 					}
@@ -250,7 +265,7 @@ func Detect(procs []Proc, panePID, ignorePID int) (*Program, error) {
 	for _, a := range ancestorsOf(byPID, owner) {
 		skip[a.PID] = true
 	}
-	if kind == KindClaude {
+	if kind.IsAgent() {
 		markDescendants(procs, owner.PID, skip)
 	}
 	if ignored != nil {

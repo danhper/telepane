@@ -156,12 +156,16 @@ screen arrive last.
 there, in a new tmux window, and prints the new pane (`duvel:%31`). It does not
 move processes: only what is needed to start the program again travels.
 
-- It can move a shell that waits at its prompt, and Claude Code. A pane that
-  runs anything else (an editor, `ssh`, a build) is refused.
+- It can move a shell that waits at its prompt, Claude Code, Codex, and
+  Antigravity (`agy`). A pane that runs anything else (an editor, `ssh`, a
+  build) is refused.
 - A shell starts again in the same directory with its scrollback, which is
-  replayed so that it scrolls into the new pane's history. Claude Code resumes
-  its conversation: the transcript is copied and the agent is started with
-  `--resume`. Claude Code has to be installed and logged in on the target.
+  replayed so that it scrolls into the new pane's history. Agents resume their
+  conversation: Claude Code copies the session `.jsonl` and runs `claude
+  --resume <id>`; Codex copies the rollout `.jsonl` and runs `codex resume -C
+  <dir> <id>`; Antigravity snapshots `conversations/<id>.db` (and its optional
+  annotation) and runs `agy --resume <id>`. The agent has to be installed and
+  logged in on the target.
 - In a git repository the target must have a clone at the same path, relative
   to the home directory (or at `--dir`), with no uncommitted changes and no
   sparse checkout. It is put on the same branch and commit and receives the
@@ -182,9 +186,10 @@ move processes: only what is needed to start the program again travels.
 - Not moved: files that git ignores, what was staged (it arrives unstaged),
   the contents of submodules, LFS objects that were never pushed, background
   jobs, shell variables and the shell's command history, and anything outside
-  a git repository. Of an agent only the conversation file (`.jsonl`) moves,
-  not the directories Claude Code keeps beside it for a session, and the
-  agent is started without the options it had (a model, a permission mode).
+  a git repository. Of an agent only the conversation file moves (not side
+  directories such as Claude Code's session folders or Antigravity's `brain/`
+  artifacts), and the agent is started without the options it had (a model, a
+  permission mode).
 - A pane of this machine becomes a viewer of the new pane, so it stays where it
   is on screen. A pane of another machine is killed and the new one is opened
   here. `--close` kills the old pane in both cases; `--keep` leaves it running.
@@ -206,7 +211,8 @@ move processes: only what is needed to start the program again travels.
   so. `--force` skips this check.
 - When the agent does not start in the new pane within 10 seconds, the old pane
   is left running. The command exits non-zero and prints the command that
-  continues the conversation on the target (`claude --resume <id>`).
+  continues the conversation on the target (such as `claude --resume <id>`,
+  `codex resume -C <dir> <id>`, or `agy --resume <id>`).
 - When the target refuses, nothing was moved and the pane runs where it was.
   When the connection to the target is lost during the last step, the target
   may or may not have recreated the pane: the command says so, so look there
@@ -232,11 +238,13 @@ host when combined with `--popup` or `--pick`. Invoking `teleport` on a local
 viewer pane moves the remote pane it shows, offering this machine first so the
 same shortcut can bring a pane back.
 
-When the pane's agent used the default configuration directory, the target
-puts the conversation in its own daemon's `CLAUDE_CONFIG_DIR` if that is set,
-and starts the agent with it. On macOS telepane cannot read another process's
-environment, so for a pane there it assumes the daemon's own variable is the
-agent's.
+When the pane's agent used a non-default configuration directory
+(`CLAUDE_CONFIG_DIR` for Claude Code, `CODEX_HOME` for Codex), telepane reads
+the process's environment (on both Linux and macOS), maps the path to the
+target's home directory, and starts the agent with the same variable set. When
+the agent used the default directory, the target puts the conversation in its
+own daemon's variable if set, else `~/.claude` / `~/.codex`. For Antigravity,
+`sqlite3` (or `python3`) is used to snapshot active WAL-mode databases cleanly.
 
 ### Clipboard and bell
 

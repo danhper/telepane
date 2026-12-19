@@ -50,9 +50,9 @@ active client to choose HOST (meant for a tmux keybinding such as
 teleport.default_host in the config is used, or pre-selected first in --pick
 and --popup (unless --to names another host to pre-select).
 
-Two kinds of pane can be moved: a shell that waits at its prompt, and Claude
-Code. A shell starts again in the same directory with its scrollback. Claude
-Code resumes its conversation.
+Four kinds of pane can be moved: a shell that waits at its prompt, Claude Code,
+Codex, and Antigravity (agy). A shell starts again in the same directory with
+its scrollback. Agents resume their conversation.
 
 When the pane works in a git repository, HOST must have a clone of it at the
 same path (relative to the home directory when it is under it; --dir names

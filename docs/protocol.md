@@ -288,26 +288,27 @@ each other: the client carries every byte.
 What each call guarantees:
 
 - **`teleport-inspect`** changes nothing. It works out what the pane runs
-  (`kind`: `shell` or `claude`, `wire.TeleportKindShell` and
-  `wire.TeleportKindClaude`), its directory `dir`, the source's `home`, the git
-  work tree (`git`: `root`, `subdir`, `branch`, `head`; absent outside a work
-  tree), the agent session (`claude`: `session`, `config_dir`, `config_set`,
-  `busy`) and `root_shell`, whether the pane's first process is a shell, which
-  means that an agent in it was started from a prompt. It fails when the pane
-  is gone or has exited, runs a program that is not a shell or Claude Code,
-  runs an agent that is `busy`, or has other programs on its terminal (the
-  `Others` of `program.Detect`: background or suspended jobs, which would die
-  with the pane), unless `force` is set. In a git work tree it also fails when
-  HEAD has no commit yet, or a merge, cherry-pick, revert, rebase or bisect is
-  in progress. `ignore_pid` is the process of the command that asks when it
-  was typed in the pane itself. When that process is called `telepane` and is
-  in the foreground process group, or one of its ancestors is (an agent runs
-  its tools in a group of their own, so a claude ancestor also counts), the
-  program of the pane is its parent, which is what ran before the command; but
-  when a claude process is among its ancestors, the nearest one is the
-  program, so a `telepane teleport` run by an agent's shell tool names the
-  agent and not the shell the tool started. Who is not one of the other
-  programs is in `architecture.md`.
+  (`kind`: `shell`, `claude`, `codex` or `agy`, `wire.TeleportKind*`), its
+  directory `dir`, the source's `home`, the git work tree (`git`: `root`,
+  `subdir`, `branch`, `head`; absent outside a work tree), the agent session
+  (`claude`: `session`, `config_dir`, `config_set`, `busy`; `codex`: `session`,
+  `config_dir`, `config_set`, `busy`, `rel_path`; or `agy`: `session`, `busy`)
+  and `root_shell`, whether the pane's first process is a shell, which means
+  that an agent in it was started from a prompt. It fails when the pane is gone
+  or has exited, runs a program that is not a shell or supported agent, runs an
+  agent that is `busy`, or has other programs on its terminal (the `Others` of
+  `program.Detect`: background or suspended jobs, which would die with the
+  pane), unless `force` is set. In a git work tree it also fails when HEAD has
+  no commit yet, or a merge, cherry-pick, revert, rebase or bisect is in
+  progress. `ignore_pid` is the process of the command that asks when it was
+  typed in the pane itself. When that process is called `telepane` and is in
+  the foreground process group, or one of its ancestors is (an agent runs its
+  tools in a group of their own, so an agent ancestor also counts), the program
+  of the pane is its parent, which is what ran before the command; but when an
+  agent process is among its ancestors, the nearest one is the program, so a
+  `telepane teleport` run by an agent's shell tool names the agent and not the
+  shell the tool started. Who is not one of the other programs is in
+  `architecture.md`.
 - **`teleport-prepare`** checks that the target can take the pane, and changes
   nothing. `dir` is the directory named by the user; without it the target uses
   the inspect result's `dir` with the source's `home` replaced by its own, and
@@ -436,13 +437,14 @@ What each call guarantees:
   `force` skips the check, but `meta.json` must still name the pane. The check
   is made only when `pane` is set.
 
-**Blobs.** `name` is one of three:
+**Blobs.** `name` is one of four:
 
 | `name` | Constant | Content |
 |---|---|---|
 | `bundle` | `wire.TeleportBundle` | A git bundle with the snapshot of the work tree. Absent when the target already has the snapshot. |
 | `history` | `wire.TeleportHistory` | The scrollback of a shell, ready to be written to a terminal. Absent for an agent, when the user asked for none (`no_history`) and when there is none. |
-| `transcript` | `wire.TeleportTranscript` | The agent's conversation file (JSONL), copied when the export is made so that all chunks are of one instant. Absent when the session has no transcript yet. |
+| `transcript` | `wire.TeleportTranscript` | The agent's conversation file (Claude Code JSONL, Codex rollout JSONL, or Antigravity SQLite DB backup), snapshotted when the export is made so that all chunks are of one instant. Absent when the session has no conversation file yet. |
+| `annotation` | `wire.TeleportAnnotation` | Optional metadata file alongside an agent conversation (such as Antigravity's `annotations/<id>.pbtxt`). |
 
 Any other name is an error. The scrollback is cut to its newest 16 MiB.
 

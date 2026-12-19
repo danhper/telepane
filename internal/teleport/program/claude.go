@@ -2,6 +2,7 @@ package program
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -56,18 +56,50 @@ type ClaudeSession struct {
 	Busy bool
 }
 
-// ProcessEnv returns the environment of a process. Only Linux is supported.
-func ProcessEnv(pid int) (map[string]string, error) {
-	if runtime.GOOS != "linux" {
-		return nil, ErrNoProcessEnv
+// parseProcArgs2 parses the macOS kern.procargs2 buffer layout:
+// int32 argc, NUL-terminated exec_path + NUL padding, argc NUL-terminated
+// argv entries, followed by NUL-terminated KEY=VALUE environment entries.
+func parseProcArgs2(raw []byte) (map[string]string, error) {
+	if len(raw) < 4 {
+		return nil, errors.New("kern.procargs2 buffer too short")
 	}
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
-	if err != nil {
-		return nil, err
+	argc := int(binary.LittleEndian.Uint32(raw[:4]))
+	if argc < 0 {
+		return nil, fmt.Errorf("kern.procargs2 invalid argc %d", argc)
+	}
+	pos := 4
+	// Skip exec_path and trailing NUL alignment bytes.
+	nul := bytes.IndexByte(raw[pos:], 0)
+	if nul < 0 {
+		return map[string]string{}, nil
+	}
+	pos += nul + 1
+	for pos < len(raw) && raw[pos] == 0 {
+		pos++
+	}
+	// Skip argv[0..argc-1].
+	for range argc {
+		i := bytes.IndexByte(raw[pos:], 0)
+		if i < 0 {
+			return map[string]string{}, nil
+		}
+		pos += i + 1
 	}
 	env := make(map[string]string)
-	for _, kv := range bytes.Split(data, []byte{0}) {
-		if k, v, ok := strings.Cut(string(kv), "="); ok && k != "" {
+	for pos < len(raw) {
+		if raw[pos] == 0 {
+			break
+		}
+		i := bytes.IndexByte(raw[pos:], 0)
+		var entry string
+		if i < 0 {
+			entry = string(raw[pos:])
+			pos = len(raw)
+		} else {
+			entry = string(raw[pos : pos+i])
+			pos += i + 1
+		}
+		if k, v, ok := strings.Cut(entry, "="); ok && k != "" {
 			env[k] = v
 		}
 	}
@@ -99,6 +131,16 @@ func FindClaudeSession(pid int, args string, env map[string]string, fallbackEnv 
 		Status    string `json:"status"`
 	}
 	data, err := os.ReadFile(filepath.Join(s.ConfigDir, "sessions", strconv.Itoa(pid)+".json"))
+	if err != nil && !s.ConfigSet && home != "" {
+		// Fallback when process env was unavailable or lacked CLAUDE_CONFIG_DIR:
+		// check sibling ~/.claude* directories (such as ~/.claude.personal) for
+		// this exact PID's session file.
+		if altDir, altData, ok := findClaudeSessionFileInHome(home, pid); ok {
+			s.ConfigDir = altDir
+			s.ConfigSet = true
+			data, err = altData, nil
+		}
+	}
 	if err == nil && json.Unmarshal(data, &info) == nil && uuidRe.MatchString(info.SessionID) {
 		s.ID, s.Cwd, s.Busy = info.SessionID, info.Cwd, info.Status == "busy"
 	} else if id := sessionIDFromArgs(args); id != "" {
@@ -134,6 +176,33 @@ func FindClaudeSession(pid int, args string, env map[string]string, fallbackEnv 
 		return nil, fmt.Errorf("the transcript of session %s exists in several project directories and telepane cannot tell which one the pane uses: %s", s.ID, strings.Join(matches, ", "))
 	}
 	return s, nil
+}
+
+// findClaudeSessionFileInHome looks for sessions/<pid>.json inside ~/.claude*
+// directories other than ~/.claude. Returns a match only when exactly one
+// directory has it.
+func findClaudeSessionFileInHome(home string, pid int) (dir string, data []byte, ok bool) {
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return "", nil, false
+	}
+	sessFile := strconv.Itoa(pid) + ".json"
+	for _, e := range entries {
+		name := e.Name()
+		if name == ".claude" || !strings.HasPrefix(name, ".claude") {
+			continue
+		}
+		candDir := filepath.Join(home, name)
+		b, err := os.ReadFile(filepath.Join(candDir, "sessions", sessFile))
+		if err != nil {
+			continue
+		}
+		if ok {
+			return "", nil, false // ambiguous
+		}
+		dir, data, ok = candDir, b, true
+	}
+	return dir, data, ok
 }
 
 func sessionIDFromArgs(args string) string {
@@ -173,67 +242,92 @@ func InstallTranscript(configDir, cwd, id, src string, force bool) (path, backup
 	}
 	dir := filepath.Join(configDir, "projects", Slug(cwd))
 	path = filepath.Join(dir, id+".jsonl")
-
-	in, err := os.Open(src)
+	backup, err = installAppendOnlyFile(path, src, force)
 	if err != nil {
 		return "", "", err
+	}
+	return path, backup, nil
+}
+
+// installAppendOnlyFile installs src at path atomically (mode 0600). Identical
+// content is left alone, an existing file that is a byte prefix of src is
+// replaced, and any other existing file returns ErrDiverged unless force is
+// set, in which case the old file is kept at <path>.<UTC time>.bak.
+func installAppendOnlyFile(path, src string, force bool) (backup string, err error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
 	}
 	defer in.Close()
 
 	rel, err := compareFiles(path, in)
 	switch {
 	case err != nil:
-		return "", "", err
+		return "", err
 	case rel == relIdentical:
-		return path, "", nil
+		return "", nil
 	case rel == relDiverged && !force:
-		return "", "", fmt.Errorf("%w: %s", ErrDiverged, path)
+		return "", fmt.Errorf("%w: %s", ErrDiverged, path)
 	}
 	if _, err := in.Seek(0, io.SeekStart); err != nil {
-		return "", "", err
+		return "", err
 	}
 
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", "", err
+		return "", err
 	}
 	// Same directory so the rename is atomic; CreateTemp creates mode 0600.
 	tmp, err := os.CreateTemp(dir, ".telepane-*.tmp")
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	defer os.Remove(tmp.Name())
 	if _, err := io.Copy(tmp, in); err != nil {
 		tmp.Close()
-		return "", "", err
+		return "", err
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return "", "", err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", "", err
+		return "", err
 	}
 	if rel == relDiverged {
-		// Link so path is never missing; fall back to rename where hard
-		// links are unavailable.
-		stamp := time.Now().UTC().Format("20060102T150405Z")
-		backup = path + "." + stamp + ".bak"
-		for i := 1; ; i++ {
-			if _, err := os.Lstat(backup); errors.Is(err, os.ErrNotExist) {
-				break
-			}
-			backup = fmt.Sprintf("%s.%s-%d.bak", path, stamp, i)
-		}
-		if err := os.Link(path, backup); err != nil {
-			if err := os.Rename(path, backup); err != nil {
-				return "", "", err
-			}
+		backup, err = backupFile(path)
+		if err != nil {
+			return "", err
 		}
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
-		return "", "", err
+		return "", err
 	}
-	return path, backup, nil
+	return backup, nil
+}
+
+// nextBackupPath returns an unused <path>.<UTC time>.bak name.
+func nextBackupPath(path string) string {
+	stamp := time.Now().UTC().Format("20060102T150405Z")
+	backup := path + "." + stamp + ".bak"
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(backup); errors.Is(err, os.ErrNotExist) {
+			return backup
+		}
+		backup = fmt.Sprintf("%s.%s-%d.bak", path, stamp, i)
+	}
+}
+
+// backupFile keeps the existing file at path as <path>.<UTC time>.bak, using a
+// hard link when possible so path is never missing before rename.
+func backupFile(path string) (string, error) {
+	backup := nextBackupPath(path)
+	if err := os.Link(path, backup); err != nil {
+		if err := os.Rename(path, backup); err != nil {
+			return "", err
+		}
+	}
+	return backup, nil
 }
 
 type relation int

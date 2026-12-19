@@ -39,7 +39,7 @@ func cleanEnv() []string {
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		switch k {
-		case "TMUX", "TMUX_PANE", "CLAUDE_CONFIG_DIR":
+		case "TMUX", "TMUX_PANE", "CLAUDE_CONFIG_DIR", "CODEX_HOME":
 			continue
 		}
 		env = append(env, kv)
@@ -78,6 +78,7 @@ func newMachineWith(t *testing.T, noClaude bool) *machine {
 	// it, which for the daemon's panes is the daemon's own (see below).
 	m.srv.Run("set-environment", "-g", "HOME", home)
 	m.srv.Run("set-environment", "-g", "-r", "CLAUDE_CONFIG_DIR")
+	m.srv.Run("set-environment", "-g", "-r", "CODEX_HOME")
 	m.d = startHomeDaemon(t, m.srv, home)
 	return m
 }
@@ -1333,4 +1334,168 @@ func TestTeleportPopupEndToEnd(t *testing.T) {
 	if got := w.dst.srv.Display(remotePane, "#{pane_current_path}"); got != dstDir {
 		t.Fatalf("remote cwd = %q, want %q", got, dstDir)
 	}
+}
+
+func (m *machine) startCodex(pane string, extra ...string) {
+	m.t.Helper()
+	cmd := "codex --session-id " + sessionUUID
+	if len(extra) > 0 {
+		cmd += " " + strings.Join(extra, " ")
+	}
+	m.typeLine(pane, cmd)
+	m.waitText(pane, "fakecodex started "+sessionUUID)
+}
+
+func (m *machine) startAgy(pane string, extra ...string) {
+	m.t.Helper()
+	cmd := "agy --session-id " + sessionUUID
+	if len(extra) > 0 {
+		cmd += " " + strings.Join(extra, " ")
+	}
+	m.typeLine(pane, cmd)
+	m.waitText(pane, "fakeagy started "+sessionUUID)
+}
+
+func TestTeleportCodexFromPrompt(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startCodex(pane)
+
+	got := w.ok(w.teleport(pane))
+	w.dst.waitText(got, "fakecodex resumed "+sessionUUID+" lines=3 cd="+w.dstRepo+" cwd="+w.dstRepo)
+	w.moved()
+	// The pane is a shell with codex running in it, not codex as root command.
+	w.dst.srv.Run("send-keys", "-t", got, "C-d")
+	w.dst.answers(got, "AFTER")
+}
+
+func TestTeleportCodexCustomConfigDir(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	srcCfg, dstCfg := filepath.Join(w.src.home, ".codex.personal"), filepath.Join(w.dst.home, ".codex.personal")
+	w.mkdir(srcCfg)
+	w.mkdir(dstCfg)
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.typeLine(pane, "CODEX_HOME="+quote(srcCfg)+" codex --session-id "+sessionUUID)
+	w.src.waitText(pane, "fakecodex started "+sessionUUID)
+
+	got := w.ok(w.teleport(pane))
+	w.dst.waitText(got, "fakecodex resumed "+sessionUUID+" lines=3 cd="+w.dstRepo+" cwd="+w.dstRepo+" config="+dstCfg)
+	w.moved()
+}
+
+func TestTeleportCodexBusy(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startCodex(pane, "--busy")
+
+	r := w.teleport(pane)
+	w.refused(r, "working")
+	w.untouched()
+
+	got := w.ok(w.teleport("--force", pane))
+	w.dst.waitText(got, "fakecodex resumed "+sessionUUID+" lines=2 cd="+w.dstRepo)
+	w.moved()
+}
+
+func TestTeleportCodexDivergedRefusedThenReplaced(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startCodex(pane)
+
+	dstRollout := filepath.Join(w.dst.home, ".codex", "sessions", "2026", "12", "19", "rollout-2026-12-19T00-00-00-"+sessionUUID+".jsonl")
+	writeFile(t, dstRollout, "{\"different\":true}\n")
+
+	r := w.teleport(pane)
+	w.refused(r, "--replace-session")
+	w.untouched()
+
+	got := w.ok(w.teleport("--replace-session", pane))
+	w.dst.waitText(got, "fakecodex resumed "+sessionUUID+" lines=3 cd="+w.dstRepo)
+	w.moved()
+}
+
+func TestTeleportAgyFromPrompt(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		if _, err := exec.LookPath("python3"); err != nil {
+			t.Skip("neither sqlite3 nor python3 installed")
+		}
+	}
+	w := newWorld(t)
+	w.setupGit("proj")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startAgy(pane, "--title", "TeleportTest")
+
+	got := w.ok(w.teleport(pane))
+	w.dst.waitText(got, `fakeagy resumed `+sessionUUID+` steps=2 cwd=`+w.dstRepo+` ann=title:"TeleportTest"`)
+	w.moved()
+	w.dst.srv.Run("send-keys", "-t", got, "C-d")
+	w.dst.answers(got, "AFTER")
+}
+
+func TestTeleportAgyBusy(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		if _, err := exec.LookPath("python3"); err != nil {
+			t.Skip("neither sqlite3 nor python3 installed")
+		}
+	}
+	w := newWorld(t)
+	w.setupGit("proj")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startAgy(pane, "--busy")
+
+	r := w.teleport(pane)
+	w.refused(r, "working")
+	w.untouched()
+
+	got := w.ok(w.teleport("--force", pane))
+	w.dst.waitText(got, "fakeagy resumed "+sessionUUID+" steps=2 cwd="+w.dstRepo)
+	w.moved()
+}
+
+func TestTeleportAgyDivergedRefusedThenReplaced(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		if _, err := exec.LookPath("python3"); err != nil {
+			t.Skip("neither sqlite3 nor python3 installed")
+		}
+	}
+	w := newWorld(t)
+	w.setupGit("proj")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startAgy(pane)
+
+	// Place a diverged SQLite conversation on the target.
+	dstDB := filepath.Join(w.dst.home, ".gemini", "antigravity-cli", "conversations", sessionUUID+".db")
+	w.mkdir(filepath.Dir(dstDB))
+	sql := "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, step_payload BLOB); INSERT INTO steps VALUES (0, 15, 'other');"
+	if bin, err := exec.LookPath("sqlite3"); err == nil {
+		cmd := exec.Command(bin, dstDB)
+		cmd.Stdin = strings.NewReader(sql)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sqlite3: %v\n%s", err, out)
+		}
+	} else {
+		cmd := exec.Command("python3", "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()", dstDB, sql)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("python3: %v\n%s", err, out)
+		}
+	}
+
+	r := w.teleport(pane)
+	w.refused(r, "--replace-session")
+	w.untouched()
+
+	got := w.ok(w.teleport("--replace-session", pane))
+	w.dst.waitText(got, "fakeagy resumed "+sessionUUID+" steps=2 cwd="+w.dstRepo)
+	w.moved()
 }
