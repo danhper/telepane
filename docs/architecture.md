@@ -544,10 +544,11 @@ agent) is in `inspect` or `prepare`, which change nothing.
 a local pane id (or runs on the active pane), it checks that pane option first —
 falling back to the window option only when the window holds one pane so a local
 split is not mistaken for a viewer — and teleports the remote pane it shows.
-`--pick` runs a raw-terminal host chooser over the fleet cache; `--popup`
-launches `--pick` in a `tmux display-popup -EE -k` via `run-shell -b -C` so the
-caller returns immediately without occupying the pane's foreground and the popup
-closes automatically on success or cancellation while staying open on error.
+`--pick` (also supported by `telepane new`) runs a raw-terminal host chooser
+over the fleet cache; `--popup` launches `--pick` in a `tmux display-popup -EE
+-k` via `run-shell -b -C` so the caller returns immediately without occupying
+the pane's foreground and the popup closes automatically on success or
+cancellation while staying open on error.
 
 ### What runs in the pane
 

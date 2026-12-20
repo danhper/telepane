@@ -114,6 +114,7 @@ telepane hosts                       # the machines, and whether they answer
 telepane attach duvel:%12            # show a remote pane in this terminal
 telepane open duvel:%12              # same, in its own local tmux window (or focus it)
 telepane new --host duvel --dir /home/me/src/api -- claude
+telepane new --popup                 # pick the host in a tmux popup (for a keybinding)
 telepane kill duvel:%12
 telepane teleport --to duvel         # type in a pane: move it to duvel
 telepane teleport --popup            # pick the target in a tmux popup (for a keybinding)

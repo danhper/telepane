@@ -23,7 +23,7 @@ func TestTeleportHostChoices(t *testing.T) {
 
 	t.Run("local source pins connected default first", func(t *testing.T) {
 		got := teleportHostChoices("laptop", "10.0.0.9:29808", "laptop", "charlie", cached)
-		want := []teleportHostChoice{
+		want := []hostChoice{
 			{Host: "charlie", Connected: true, Default: true},
 			{Host: "bravo", Connected: true},
 			{Host: "alpha", Connected: false},
@@ -33,7 +33,7 @@ func TestTeleportHostChoices(t *testing.T) {
 
 	t.Run("local source pins offline default first", func(t *testing.T) {
 		got := teleportHostChoices("laptop", "10.0.0.9:29808", "laptop", "alpha", cached)
-		want := []teleportHostChoice{
+		want := []hostChoice{
 			{Host: "alpha", Connected: false, Default: true},
 			{Host: "bravo", Connected: true},
 			{Host: "charlie", Connected: true},
@@ -50,7 +50,7 @@ func TestTeleportHostChoices(t *testing.T) {
 
 	t.Run("remote source equal to default pins local machine first", func(t *testing.T) {
 		got := teleportHostChoices("bravo", "10.0.0.2:29808", "laptop", "bravo", cached)
-		want := []teleportHostChoice{
+		want := []hostChoice{
 			{Host: "laptop", Local: true, Connected: true},
 			{Host: "charlie", Connected: true},
 			{Host: "alpha", Connected: false},
@@ -60,7 +60,7 @@ func TestTeleportHostChoices(t *testing.T) {
 
 	t.Run("remote source with another default pins default above local", func(t *testing.T) {
 		got := teleportHostChoices("bravo", "10.0.0.2:29808", "laptop", "charlie", cached)
-		want := []teleportHostChoice{
+		want := []hostChoice{
 			{Host: "charlie", Connected: true, Default: true},
 			{Host: "laptop", Local: true, Connected: true},
 			{Host: "alpha", Connected: false},
@@ -85,7 +85,7 @@ func TestTeleportHostChoices(t *testing.T) {
 	})
 }
 
-func assertChoicesEqual(t *testing.T, got, want []teleportHostChoice) {
+func assertChoicesEqual(t *testing.T, got, want []hostChoice) {
 	t.Helper()
 	if len(got) != len(want) {
 		t.Fatalf("choices = %+v, want %+v", got, want)
@@ -98,11 +98,12 @@ func assertChoicesEqual(t *testing.T, got, want []teleportHostChoice) {
 }
 
 func TestRunHostPicker(t *testing.T) {
-	choices := []teleportHostChoice{
+	choices := []hostChoice{
 		{Host: "duvel", Connected: true, Default: true},
 		{Host: "orval", Connected: true},
 		{Host: "chimay", Connected: false},
 	}
+	prompt := hostPickerPrompt{Header: "Teleport %5 to:", Action: "teleport"}
 
 	cases := []struct {
 		name   string
@@ -130,7 +131,7 @@ func TestRunHostPicker(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			got, ok, err := runHostPicker(strings.NewReader(tc.input), &out, "%5", choices, 60, 14)
+			got, ok, err := runHostPicker(strings.NewReader(tc.input), &out, prompt, choices, 60, 14)
 			if err != nil {
 				t.Fatalf("err = %v", err)
 			}
@@ -149,9 +150,12 @@ func TestRunHostPicker(t *testing.T) {
 			_ = pw.Close()
 		}()
 		var out bytes.Buffer
-		got, ok, err := runHostPicker(pr, &out, "duvel:%3", choices, 60, 14)
+		got, ok, err := runHostPicker(pr, &out, hostPickerPrompt{Header: "New window on:", Action: "open"}, choices, 60, 14)
 		if err != nil || !ok || got != "orval" {
 			t.Fatalf("got (%q, %v, %v), want (orval, true, nil)", got, ok, err)
+		}
+		if !strings.Contains(out.String(), "New window on:") || !strings.Contains(out.String(), "Enter: open") {
+			t.Errorf("picker output missing custom prompt:\n%s", out.String())
 		}
 	})
 }
