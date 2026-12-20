@@ -4,6 +4,8 @@
 package main
 
 import (
+	"encoding/binary"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -57,9 +59,10 @@ func main() {
 			fmt.Printf("fakeagy MISSING DB %s\n", dbPath)
 		} else {
 			steps := querySQL(dbPath, "SELECT COUNT(*) FROM steps;")
+			ws := readPrimaryWS(dbPath)
 			ann, _ := os.ReadFile(annPath)
-			fmt.Printf("fakeagy resumed %s steps=%s cwd=%s ann=%s\n",
-				id, strings.TrimSpace(steps), cwd, strings.TrimSpace(string(ann)))
+			fmt.Printf("fakeagy resumed %s steps=%s cwd=%s ws=%s ann=%s\n",
+				id, strings.TrimSpace(steps), cwd, ws, strings.TrimSpace(string(ann)))
 		}
 		waitExit()
 		return
@@ -69,12 +72,15 @@ func main() {
 		fmt.Println("fakeagy:", err)
 		os.Exit(1)
 	}
-	execSQL(dbPath, `
+	metaHex := strings.ToUpper(hex.EncodeToString(buildMetaBlob("file://"+cwd, id)))
+	execSQL(dbPath, fmt.Sprintf(`
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, step_payload BLOB);
 INSERT OR REPLACE INTO steps VALUES (0, 15, 'hello');
 INSERT OR REPLACE INTO steps VALUES (1, 15, 'world');
-`)
+CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+INSERT OR REPLACE INTO trajectory_metadata_blob VALUES ('main', X'%s');
+`, metaHex))
 	if *title != "" {
 		if err := os.MkdirAll(filepath.Dir(annPath), 0o755); err != nil {
 			fmt.Println("fakeagy:", err)
@@ -131,6 +137,51 @@ func querySQL(dbPath, sql string) string {
 	cmd := exec.Command("python3", "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute(sys.argv[2]).fetchone()[0]); c.close()", dbPath, sql)
 	out, _ := cmd.Output()
 	return string(out)
+}
+
+func buildMetaBlob(wsURI, id string) []byte {
+	appendBytes := func(dst []byte, fn uint64, v []byte) []byte {
+		dst = binary.AppendUvarint(dst, (fn<<3)|2)
+		dst = binary.AppendUvarint(dst, uint64(len(v)))
+		return append(dst, v...)
+	}
+	var ws []byte
+	ws = appendBytes(ws, 1, []byte(wsURI))
+	ws = appendBytes(ws, 2, []byte(wsURI))
+	var root []byte
+	root = appendBytes(root, 1, ws)
+	root = appendBytes(root, 6, []byte(id))
+	root = appendBytes(root, 7, []byte(wsURI))
+	return root
+}
+
+func readPrimaryWS(dbPath string) string {
+	h := strings.TrimSpace(querySQL(dbPath, "SELECT hex(data) FROM trajectory_metadata_blob WHERE id='main';"))
+	raw, err := hex.DecodeString(h)
+	if err != nil {
+		return ""
+	}
+	pos := 0
+	for pos < len(raw) {
+		tag, n := binary.Uvarint(raw[pos:])
+		if n <= 0 {
+			return ""
+		}
+		pos += n
+		if tag&7 != 2 {
+			return ""
+		}
+		ln, lnN := binary.Uvarint(raw[pos:])
+		if lnN <= 0 || pos+lnN+int(ln) > len(raw) {
+			return ""
+		}
+		val := raw[pos+lnN : pos+lnN+int(ln)]
+		pos += lnN + int(ln)
+		if tag>>3 == 7 {
+			return string(val)
+		}
+	}
+	return ""
 }
 
 func waitExit() {

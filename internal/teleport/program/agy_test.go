@@ -1,7 +1,10 @@
 package program
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -144,6 +147,83 @@ INSERT INTO conversation_summaries VALUES (%s, %s, 'CASCADE_RUN_STATUS_RUNNING',
 			t.Fatalf("err = %v", err)
 		}
 	})
+
+	t.Run("skips nonexistent workspace URI from another OS", func(t *testing.T) {
+		runSQL(t, summaryDB, fmt.Sprintf(
+			"UPDATE conversation_summaries SET workspace_uris = %s WHERE conversation_id = %s;",
+			sqliteSingleQuote(`["file:///Users/other/does-not-exist","file://`+work+`"]`),
+			sqliteSingleQuote(testAgyUUID)))
+		lock := filepath.Join(appDir, "presence", testAgyUUID+".lock")
+		openFn := func(context.Context, int) ([]string, error) { return []string{lock}, nil }
+		s, err := FindAgySession(ctx, 100, "antigravity", "/fallback", home, openFn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Cwd != work {
+			t.Fatalf("Cwd = %q, want %q", s.Cwd, work)
+		}
+		// When none exist, fall back to paneCwd.
+		runSQL(t, summaryDB, fmt.Sprintf(
+			"UPDATE conversation_summaries SET workspace_uris = %s WHERE conversation_id = %s;",
+			sqliteSingleQuote(`["file:///Users/other/does-not-exist"]`),
+			sqliteSingleQuote(testAgyUUID)))
+		s2, err := FindAgySession(ctx, 100, "antigravity", "/fallback", home, openFn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s2.Cwd != "/fallback" {
+			t.Fatalf("Cwd = %q, want /fallback", s2.Cwd)
+		}
+	})
+}
+
+func appendProtoBytes(dst []byte, fieldNum uint64, val []byte) []byte {
+	dst = binary.AppendUvarint(dst, (fieldNum<<3)|2)
+	dst = binary.AppendUvarint(dst, uint64(len(val)))
+	return append(dst, val...)
+}
+
+func appendProtoVarint(dst []byte, fieldNum, val uint64) []byte {
+	dst = binary.AppendUvarint(dst, (fieldNum<<3)|0)
+	return binary.AppendUvarint(dst, val)
+}
+
+func makeSampleTrajectoryMetadata(wsURI, gitRootURI string) []byte {
+	var ws []byte
+	ws = appendProtoBytes(ws, 1, []byte(wsURI))
+	ws = appendProtoBytes(ws, 2, []byte(gitRootURI))
+	ws = appendProtoBytes(ws, 4, []byte("main"))
+
+	var root []byte
+	root = appendProtoBytes(root, 1, ws)
+	root = appendProtoBytes(root, 6, []byte(testAgyUUID))
+	root = appendProtoBytes(root, 7, []byte(wsURI))
+	root = appendProtoBytes(root, 15, []byte{0xc9, 0xd0, 0x68, 0xcd})
+	root = appendProtoVarint(root, 25, 1)
+	return root
+}
+
+func TestRewriteAgyTrajectoryMetadata(t *testing.T) {
+	oldDir := "/Users/daniel/workspace/organizations/danhper/telepane"
+	newDir := "/home/daniel/workspace/organisations/danhper/telepane"
+	in := makeSampleTrajectoryMetadata("file://"+oldDir, "file://"+oldDir)
+	want := makeSampleTrajectoryMetadata("file://"+newDir, "file://"+newDir)
+
+	got, changed, err := rewriteAgyTrajectoryMetadata(in, agyURIRewrites(map[string]string{oldDir: newDir}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected metadata to change")
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("rewritten proto mismatch:\ngot:  %x\nwant: %x", got, want)
+	}
+	// Rewriting a second time is a no-op.
+	got2, changed2, err := rewriteAgyTrajectoryMetadata(got, agyURIRewrites(map[string]string{oldDir: newDir}))
+	if err != nil || changed2 || !bytes.Equal(got2, want) {
+		t.Fatalf("second rewrite: changed=%v err=%v", changed2, err)
+	}
 }
 
 func TestExportAndInstallAgyConversation(t *testing.T) {
@@ -153,6 +233,12 @@ func TestExportAndInstallAgyConversation(t *testing.T) {
 	srcDir := t.TempDir()
 	srcDB := filepath.Join(srcDir, testAgyUUID+".db")
 	makeAgyDB(t, srcDB, true, "turn1", "turn2")
+	oldWS := "/Users/daniel/workspace/organizations/danhper/telepane"
+	newWS := "/home/daniel/workspace/organisations/danhper/telepane"
+	metaHex := strings.ToUpper(hex.EncodeToString(makeSampleTrajectoryMetadata("file://"+oldWS, "file://"+oldWS)))
+	runSQL(t, srcDB, fmt.Sprintf(
+		"CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB); INSERT INTO trajectory_metadata_blob VALUES ('main', X'%s');",
+		metaHex))
 
 	// Export produces a standalone snapshot.
 	snap1 := filepath.Join(t.TempDir(), "snap1.db")
@@ -165,16 +251,28 @@ func TestExportAndInstallAgyConversation(t *testing.T) {
 	}
 
 	appDir := t.TempDir()
-	installed, backup, err := InstallAgyConversation(ctx, appDir, testAgyUUID, snap1, annSrc, false)
+	pathMap := map[string]string{oldWS: newWS}
+	installed, backup, err := InstallAgyConversation(ctx, appDir, testAgyUUID, snap1, annSrc, pathMap, false)
 	if err != nil || backup != "" {
 		t.Fatalf("first install: path=%q backup=%q err=%v", installed, backup, err)
 	}
 	if b, err := os.ReadFile(filepath.Join(appDir, "annotations", testAgyUUID+".pbtxt")); err != nil || string(b) != `title:"My Title"` {
 		t.Fatalf("annotation = %q err=%v", b, err)
 	}
+	gotMetaHex, ok := readAgyTrajectoryMetadataHex(ctx, installed)
+	if !ok {
+		t.Fatal("failed to read trajectory_metadata_blob from installed DB")
+	}
+	gotMeta, err := hex.DecodeString(gotMetaHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(gotMeta, []byte("file://"+newWS)) || bytes.Contains(gotMeta, []byte("file://"+oldWS)) {
+		t.Fatalf("workspace URI was not rewritten: %q", gotMeta)
+	}
 
 	// Identical re-install is a no-op.
-	if _, backup, err := InstallAgyConversation(ctx, appDir, testAgyUUID, snap1, "", false); err != nil || backup != "" {
+	if _, backup, err := InstallAgyConversation(ctx, appDir, testAgyUUID, snap1, "", pathMap, false); err != nil || backup != "" {
 		t.Fatalf("identical install: backup=%q err=%v", backup, err)
 	}
 
@@ -184,17 +282,17 @@ func TestExportAndInstallAgyConversation(t *testing.T) {
 	if err := ExportAgyDB(ctx, srcDB, snap2); err != nil {
 		t.Fatal(err)
 	}
-	if _, backup, err := InstallAgyConversation(ctx, appDir, testAgyUUID, snap2, "", false); err != nil || backup != "" {
+	if _, backup, err := InstallAgyConversation(ctx, appDir, testAgyUUID, snap2, "", pathMap, false); err != nil || backup != "" {
 		t.Fatalf("prefix install: backup=%q err=%v", backup, err)
 	}
 
 	// Diverged conversation (different step 1) refuses without force, backs up with force.
 	divDB := filepath.Join(t.TempDir(), "div.db")
 	makeAgyDB(t, divDB, false, "turn1", "diverged")
-	if _, _, err := InstallAgyConversation(ctx, appDir, testAgyUUID, divDB, "", false); !errors.Is(err, ErrDiverged) {
+	if _, _, err := InstallAgyConversation(ctx, appDir, testAgyUUID, divDB, "", nil, false); !errors.Is(err, ErrDiverged) {
 		t.Fatalf("diverged err = %v, want ErrDiverged", err)
 	}
-	_, backup, err = InstallAgyConversation(ctx, appDir, testAgyUUID, divDB, "", true)
+	_, backup, err = InstallAgyConversation(ctx, appDir, testAgyUUID, divDB, "", nil, true)
 	if err != nil || backup == "" {
 		t.Fatalf("forced install: backup=%q err=%v", backup, err)
 	}

@@ -2,6 +2,8 @@ package program
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -254,11 +256,15 @@ finally:
 }
 
 // InstallAgyConversation installs an Antigravity conversation database (and
-// optional annotation file) under appDir. An identical conversation is left
-// alone, an existing conversation whose steps are a prefix of the incoming one
-// is replaced, and a diverged conversation returns ErrDiverged unless force is
-// set (keeping a .bak snapshot of the replaced database).
-func InstallAgyConversation(ctx context.Context, appDir, id, srcDB, srcAnnotation string, force bool) (path, backup string, err error) {
+// optional annotation file) under appDir. When pathMap maps source directories
+// to target directories (for example "/Users/me/repo" -> "/home/me/repo"),
+// workspace URIs in trajectory_metadata_blob are rewritten to the target paths
+// so Antigravity runs commands in the target workspace. An identical
+// conversation is left alone, an existing conversation whose steps are a prefix
+// of the incoming one is replaced, and a diverged conversation returns
+// ErrDiverged unless force is set (keeping a .bak snapshot of the replaced
+// database).
+func InstallAgyConversation(ctx context.Context, appDir, id, srcDB, srcAnnotation string, pathMap map[string]string, force bool) (path, backup string, err error) {
 	if !uuidRe.MatchString(id) {
 		return "", "", fmt.Errorf("invalid conversation id %q", id)
 	}
@@ -267,12 +273,16 @@ func InstallAgyConversation(ctx context.Context, appDir, id, srcDB, srcAnnotatio
 	}
 	convDir := filepath.Join(appDir, "conversations")
 	path = filepath.Join(convDir, id+".db")
+	uriRewrites := agyURIRewrites(pathMap)
 
 	rel, err := compareAgyDBs(ctx, path, srcDB)
 	switch {
 	case err != nil:
 		return "", "", err
 	case rel == relIdentical:
+		if len(uriRewrites) > 0 {
+			_ = rewriteAgyDBWorkspace(ctx, path, uriRewrites)
+		}
 		if srcAnnotation != "" {
 			_ = writeAnnotation(appDir, id, srcAnnotation)
 		}
@@ -293,6 +303,11 @@ func InstallAgyConversation(ctx context.Context, appDir, id, srcDB, srcAnnotatio
 	defer os.Remove(tmpName)
 	if err := copyPlainFile(srcDB, tmpName); err != nil {
 		return "", "", err
+	}
+	if len(uriRewrites) > 0 {
+		if err := rewriteAgyDBWorkspace(ctx, tmpName, uriRewrites); err != nil {
+			return "", "", fmt.Errorf("rewrite workspace paths in conversation: %w", err)
+		}
 	}
 
 	if rel == relDiverged {
@@ -471,12 +486,232 @@ finally:
 	_ = json.Unmarshal(row[2], &urisJSON)
 	busy = status == "CASCADE_RUN_STATUS_RUNNING" || status == "CASCADE_RUN_STATUS_CANCELLING" || notIdle != 0
 	var uris []string
-	if json.Unmarshal([]byte(urisJSON), &uris) == nil && len(uris) > 0 {
-		if p := fileURIToPath(uris[0]); filepath.IsAbs(p) {
-			cwd = p
+	if json.Unmarshal([]byte(urisJSON), &uris) == nil {
+		// Pick the first workspace URI that actually exists on this machine;
+		// a conversation previously moved from another OS may still list that
+		// machine's path first.
+		for _, u := range uris {
+			if p := fileURIToPath(u); filepath.IsAbs(p) && isDir(p) {
+				cwd = p
+				break
+			}
 		}
 	}
 	return busy, cwd, true
+}
+
+func isDir(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
+
+func pathToFileURI(p string) string {
+	return (&url.URL{Scheme: "file", Path: filepath.Clean(p)}).String()
+}
+
+func agyURIRewrites(pathMap map[string]string) map[string]string {
+	out := map[string]string{}
+	for src, dst := range pathMap {
+		if src == "" || dst == "" || filepath.Clean(src) == filepath.Clean(dst) {
+			continue
+		}
+		out[pathToFileURI(src)] = pathToFileURI(dst)
+	}
+	return out
+}
+
+// rewriteAgyDBWorkspace updates workspace URIs inside trajectory_metadata_blob
+// (id='main') of an Antigravity conversation database.
+func rewriteAgyDBWorkspace(ctx context.Context, dbPath string, uriRewrites map[string]string) error {
+	if len(uriRewrites) == 0 || !isSQLiteFile(dbPath) {
+		return nil
+	}
+	hexBlob, ok := readAgyTrajectoryMetadataHex(ctx, dbPath)
+	if !ok || hexBlob == "" {
+		return nil
+	}
+	raw, err := hex.DecodeString(hexBlob)
+	if err != nil {
+		return nil
+	}
+	updated, changed, err := rewriteAgyTrajectoryMetadata(raw, uriRewrites)
+	if err != nil || !changed {
+		return err
+	}
+	return writeAgyTrajectoryMetadataHex(ctx, dbPath, strings.ToUpper(hex.EncodeToString(updated)))
+}
+
+func readAgyTrajectoryMetadataHex(ctx context.Context, dbPath string) (string, bool) {
+	const q = "SELECT hex(data) FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1;"
+	if bin, err := exec.LookPath("sqlite3"); err == nil {
+		cmd := exec.CommandContext(ctx, bin, "-readonly", dbPath, q)
+		if out, err := cmd.Output(); err == nil {
+			return strings.TrimSpace(string(out)), true
+		}
+	}
+	if py, err := exec.LookPath("python3"); err == nil {
+		const code = `import sqlite3, sys
+c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=2.0)
+try:
+    row = c.execute(sys.argv[2]).fetchone()
+    if row and row[0]:
+        print(row[0])
+finally:
+    c.close()
+`
+		cmd := exec.CommandContext(ctx, py, "-c", code, dbPath, q)
+		if out, err := cmd.Output(); err == nil {
+			return strings.TrimSpace(string(out)), true
+		}
+	}
+	return "", false
+}
+
+func writeAgyTrajectoryMetadataHex(ctx context.Context, dbPath, hexBlob string) error {
+	if bin, err := exec.LookPath("sqlite3"); err == nil {
+		script := fmt.Sprintf(".timeout 5000\nUPDATE trajectory_metadata_blob SET data = X'%s' WHERE id = 'main';\n", hexBlob)
+		cmd := exec.CommandContext(ctx, bin, dbPath)
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			return nil
+		} else {
+			if pyErr := writeAgyMetadataPython(ctx, dbPath, hexBlob); pyErr == nil {
+				return nil
+			}
+			return fmt.Errorf("sqlite3 update trajectory_metadata_blob: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	return writeAgyMetadataPython(ctx, dbPath, hexBlob)
+}
+
+func writeAgyMetadataPython(ctx context.Context, dbPath, hexBlob string) error {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		return err
+	}
+	const code = `import sqlite3, sys
+data = bytes.fromhex(sys.argv[2])
+c = sqlite3.connect(sys.argv[1], timeout=5.0)
+try:
+    c.execute("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'", (data,))
+    c.commit()
+finally:
+    c.close()
+`
+	cmd := exec.CommandContext(ctx, py, "-c", code, dbPath, hexBlob)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("python3 update trajectory_metadata_blob: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// rewriteAgyTrajectoryMetadata rewrites workspace URIs inside Antigravity's
+// protobuf-encoded trajectory_metadata_blob: field 1 (repeated WorkspaceInfo
+// submessages, string fields 1 and 2) and field 7 (primary workspace URI). All
+// other fields are preserved byte-for-byte.
+func rewriteAgyTrajectoryMetadata(data []byte, uriRewrites map[string]string) ([]byte, bool, error) {
+	return rewriteProtoFields(data, func(fieldNum uint64, val []byte) ([]byte, bool, error) {
+		switch fieldNum {
+		case 1:
+			return rewriteProtoFields(val, func(subNum uint64, subVal []byte) ([]byte, bool, error) {
+				if subNum == 1 || subNum == 2 {
+					if repl, ok := rewriteURIString(string(subVal), uriRewrites); ok {
+						return []byte(repl), true, nil
+					}
+				}
+				return subVal, false, nil
+			})
+		case 7:
+			if repl, ok := rewriteURIString(string(val), uriRewrites); ok {
+				return []byte(repl), true, nil
+			}
+		}
+		return val, false, nil
+	})
+}
+
+func rewriteURIString(s string, uriRewrites map[string]string) (string, bool) {
+	if dst, ok := uriRewrites[s]; ok {
+		return dst, true
+	}
+	// Match longest prefix first so a specific repo path beats a parent path.
+	keys := make([]string, 0, len(uriRewrites))
+	for k := range uriRewrites {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return len(keys[i]) > len(keys[j]) })
+	for _, oldURI := range keys {
+		if strings.HasPrefix(s, oldURI+"/") {
+			return uriRewrites[oldURI] + s[len(oldURI):], true
+		}
+	}
+	return s, false
+}
+
+// rewriteProtoFields walks wire-format protobuf fields and invokes onBytes for
+// every length-delimited (wire type 2) field, re-encoding its varint length
+// when modified and copying all other fields verbatim.
+func rewriteProtoFields(data []byte, onBytes func(fieldNum uint64, val []byte) ([]byte, bool, error)) ([]byte, bool, error) {
+	var out []byte
+	changed := false
+	pos := 0
+	for pos < len(data) {
+		start := pos
+		tag, n := binary.Uvarint(data[pos:])
+		if n <= 0 {
+			return nil, false, errors.New("bad protobuf tag varint")
+		}
+		pos += n
+		fieldNum := tag >> 3
+		wireType := tag & 7
+		switch wireType {
+		case 0: // varint
+			_, vn := binary.Uvarint(data[pos:])
+			if vn <= 0 {
+				return nil, false, errors.New("bad protobuf value varint")
+			}
+			pos += vn
+			out = append(out, data[start:pos]...)
+		case 1: // 64-bit
+			if pos+8 > len(data) {
+				return nil, false, errors.New("truncated 64-bit protobuf field")
+			}
+			pos += 8
+			out = append(out, data[start:pos]...)
+		case 2: // length-delimited
+			ln, lnN := binary.Uvarint(data[pos:])
+			if lnN <= 0 || pos+lnN+int(ln) > len(data) {
+				return nil, false, errors.New("truncated length-delimited protobuf field")
+			}
+			valStart := pos + lnN
+			valEnd := valStart + int(ln)
+			pos = valEnd
+			newVal, mod, err := onBytes(fieldNum, data[valStart:valEnd])
+			if err != nil {
+				return nil, false, err
+			}
+			if mod {
+				changed = true
+				out = binary.AppendUvarint(out, tag)
+				out = binary.AppendUvarint(out, uint64(len(newVal)))
+				out = append(out, newVal...)
+			} else {
+				out = append(out, data[start:pos]...)
+			}
+		case 5: // 32-bit
+			if pos+4 > len(data) {
+				return nil, false, errors.New("truncated 32-bit protobuf field")
+			}
+			pos += 4
+			out = append(out, data[start:pos]...)
+		default:
+			return nil, false, fmt.Errorf("unsupported protobuf wire type %d", wireType)
+		}
+	}
+	if !changed {
+		return data, false, nil
+	}
+	return out, true, nil
 }
 
 func fileURIToPath(raw string) string {
