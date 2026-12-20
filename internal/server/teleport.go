@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -55,19 +56,24 @@ type teleportMetaFile struct {
 type inspected struct {
 	res     wire.TeleportInspectResult
 	session *program.ClaudeSession
+	codex   *program.CodexSession
+	agy     *program.AgySession
 	// pid is the process that owns the pane's foreground.
 	pid int
 }
 
 func (i *inspected) meta(pane string) (teleportMetaFile, error) {
 	m := teleportMetaFile{Pane: pane, Kind: i.res.Kind, PID: i.pid}
-	if i.session != nil {
-		var err error
-		if m.Stamp, err = program.TranscriptStamp(i.session.Transcript); err != nil {
-			return m, err
-		}
+	var err error
+	switch {
+	case i.session != nil:
+		m.Stamp, err = program.TranscriptStamp(i.session.Transcript)
+	case i.codex != nil:
+		m.Stamp, err = program.TranscriptStamp(i.codex.Transcript)
+	case i.agy != nil:
+		m.Stamp, err = program.AgyStamp(i.agy.DB)
 	}
-	return m, nil
+	return m, err
 }
 
 func (s *Server) home() (string, error) {
@@ -96,7 +102,7 @@ func (s *Server) teleportPath(id string) (string, error) {
 
 func teleportBlobName(name string) error {
 	switch name {
-	case wire.TeleportBundle, wire.TeleportHistory, wire.TeleportTranscript:
+	case wire.TeleportBundle, wire.TeleportHistory, wire.TeleportTranscript, wire.TeleportAnnotation:
 		return nil
 	}
 	return fmt.Errorf("unknown teleport file %q", name)
@@ -173,17 +179,17 @@ func (s *Server) inspect(ctx context.Context, p wire.TeleportInspectParams) (*in
 		return nil, fmt.Errorf("the pane also runs %s, which would not move and would be killed with it: end or detach what is running there, or pass --force", strings.Join(prog.Others, ", "))
 	}
 	ins := &inspected{pid: prog.PID, res: wire.TeleportInspectResult{Dir: cwd, Home: home, RootShell: prog.RootShell}}
+	var args string
+	for _, pr := range procs {
+		if pr.PID == prog.PID {
+			args = pr.Args
+		}
+	}
 	switch prog.Kind {
 	case program.KindShell:
 		ins.res.Kind = wire.TeleportKindShell
 	case program.KindClaude:
 		ins.res.Kind = wire.TeleportKindClaude
-		var args string
-		for _, pr := range procs {
-			if pr.PID == prog.PID {
-				args = pr.Args
-			}
-		}
 		// Where the process's environment cannot be read (macOS), the
 		// daemon's own says where Claude Code keeps its files.
 		env, _ := program.ProcessEnv(prog.PID)
@@ -204,6 +210,43 @@ func (s *Server) inspect(ctx context.Context, p wire.TeleportInspectParams) (*in
 		ins.session = sess
 		ins.res.Claude = &wire.TeleportClaude{
 			Session: sess.ID, ConfigDir: sess.ConfigDir, ConfigSet: sess.ConfigSet, Busy: sess.Busy,
+		}
+	case program.KindCodex:
+		ins.res.Kind = wire.TeleportKindCodex
+		env, _ := program.ProcessEnv(prog.PID)
+		sess, err := program.FindCodexSession(ctx, prog.PID, args, cwd, env, os.Getenv, home, nil)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Busy && !p.Force {
+			return nil, errors.New("the agent in the pane is working: wait until it is idle, or pass --force to move it anyway and lose the turn in progress")
+		}
+		if sess.Cwd != "" {
+			ins.res.Dir = sess.Cwd
+		} else {
+			sess.Cwd = cwd
+		}
+		ins.codex = sess
+		ins.res.Codex = &wire.TeleportCodex{
+			Session: sess.ID, ConfigDir: sess.ConfigDir, ConfigSet: sess.ConfigSet, Busy: sess.Busy, RelPath: sess.RelPath,
+		}
+	case program.KindAgy:
+		ins.res.Kind = wire.TeleportKindAgy
+		sess, err := program.FindAgySession(ctx, prog.PID, args, cwd, home, nil)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Busy && !p.Force {
+			return nil, errors.New("the agent in the pane is working: wait until it is idle, or pass --force to move it anyway and lose the turn in progress")
+		}
+		if sess.Cwd != "" {
+			ins.res.Dir = sess.Cwd
+		} else {
+			sess.Cwd = cwd
+		}
+		ins.agy = sess
+		ins.res.Agy = &wire.TeleportAgy{
+			Session: sess.ID, Busy: sess.Busy, ConfigDir: sess.AppDir, ConfigSet: sess.ConfigSet,
 		}
 	default:
 		return nil, fmt.Errorf("cannot move a %s", prog.Kind)
@@ -325,14 +368,30 @@ func (s *Server) teleportExport(ctx context.Context, p wire.TeleportInspectParam
 		}
 	}
 	// A copy, so that every chunk the caller reads is of the same instant.
-	if ins.session != nil && ins.session.Transcript != "" {
+	switch {
+	case ins.session != nil && ins.session.Transcript != "":
 		if err := copyFile(ins.session.Transcript, filepath.Join(dir, wire.TeleportTranscript)); err != nil {
 			return nil, fmt.Errorf("copying the session transcript: %w", err)
+		}
+	case ins.codex != nil && ins.codex.Transcript != "":
+		if err := copyFile(ins.codex.Transcript, filepath.Join(dir, wire.TeleportTranscript)); err != nil {
+			return nil, fmt.Errorf("copying the Codex session rollout: %w", err)
+		}
+	case ins.agy != nil:
+		if ins.agy.DB != "" {
+			if err := program.ExportAgyDB(ctx, ins.agy.DB, filepath.Join(dir, wire.TeleportTranscript)); err != nil {
+				return nil, fmt.Errorf("snapshotting the Antigravity conversation: %w", err)
+			}
+		}
+		if ins.agy.Annotation != "" {
+			if err := copyFile(ins.agy.Annotation, filepath.Join(dir, wire.TeleportAnnotation)); err != nil {
+				return nil, fmt.Errorf("copying the Antigravity annotation: %w", err)
+			}
 		}
 	}
 
 	res = &wire.TeleportExportResult{ID: id, Inspect: ins.res}
-	for _, name := range []string{wire.TeleportBundle, wire.TeleportHistory, wire.TeleportTranscript} {
+	for _, name := range []string{wire.TeleportBundle, wire.TeleportHistory, wire.TeleportTranscript, wire.TeleportAnnotation} {
 		st, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
 			continue
@@ -450,6 +509,12 @@ type landing struct {
 	// default one.
 	claudeDir string
 	claudeEnv bool
+	// codexDir is Codex's CODEX_HOME here, and codexEnv whether the new pane
+	// must set CODEX_HOME.
+	codexDir string
+	codexEnv bool
+	// agyDir is Antigravity CLI's data directory (~/.gemini/antigravity-cli).
+	agyDir string
 }
 
 // mapHome translates a path on the source to this machine: a path under the
@@ -532,6 +597,40 @@ func (s *Server) land(ctx context.Context, ins wire.TeleportInspectResult, dirFl
 			}
 		}
 	}
+	if c := ins.Codex; c != nil {
+		if !program.ValidSessionID(c.Session) {
+			return nil, errors.New("bad session id")
+		}
+		l.codexDir = filepath.Join(home, ".codex")
+		if d := os.Getenv("CODEX_HOME"); d != "" && filepath.IsAbs(d) && !c.ConfigSet {
+			l.codexDir, l.codexEnv = filepath.Clean(d), true
+		}
+		if c.ConfigSet {
+			if !filepath.IsAbs(c.ConfigDir) {
+				return nil, fmt.Errorf("configuration directory %q is not an absolute path", c.ConfigDir)
+			}
+			l.codexEnv = true
+			l.codexDir = mapHome(c.ConfigDir, ins.Home, home)
+			if st, err := os.Stat(l.codexDir); err != nil || !st.IsDir() {
+				return nil, fmt.Errorf("the pane's Codex uses CODEX_HOME %s, and %s does not exist on %s", c.ConfigDir, l.codexDir, s.host)
+			}
+		}
+	}
+	if a := ins.Agy; a != nil {
+		if !program.ValidSessionID(a.Session) {
+			return nil, errors.New("bad session id")
+		}
+		l.agyDir = filepath.Join(home, ".gemini", "antigravity-cli")
+		if a.ConfigSet {
+			if !filepath.IsAbs(a.ConfigDir) {
+				return nil, fmt.Errorf("configuration directory %q is not an absolute path", a.ConfigDir)
+			}
+			l.agyDir = mapHome(a.ConfigDir, ins.Home, home)
+			if st, err := os.Stat(l.agyDir); err != nil || !st.IsDir() {
+				return nil, fmt.Errorf("the pane's Antigravity uses %s, and %s does not exist on %s", a.ConfigDir, l.agyDir, s.host)
+			}
+		}
+	}
 	return l, nil
 }
 
@@ -561,11 +660,13 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 		return nil, err
 	}
 	switch ins.Kind {
-	case wire.TeleportKindShell, wire.TeleportKindClaude:
+	case wire.TeleportKindShell, wire.TeleportKindClaude, wire.TeleportKindCodex, wire.TeleportKindAgy:
 	default:
 		return nil, fmt.Errorf("this daemon cannot recreate a %q pane: update telepane on %s", ins.Kind, s.host)
 	}
-	if ins.Kind == wire.TeleportKindClaude && ins.Claude == nil {
+	if (ins.Kind == wire.TeleportKindClaude && ins.Claude == nil) ||
+		(ins.Kind == wire.TeleportKindCodex && ins.Codex == nil) ||
+		(ins.Kind == wire.TeleportKindAgy && ins.Agy == nil) {
 		return nil, errors.New("the export names no agent session")
 	}
 	s.tpMu.Lock()
@@ -609,16 +710,47 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 	// does no harm. The work tree is changed last.
 	out := &wire.TeleportImportResult{}
 	resume := false
-	if path := have[wire.TeleportTranscript]; path != "" && ins.Claude != nil {
-		_, backup, err := program.InstallTranscript(l.claudeDir, l.dir, ins.Claude.Session, path, p.Force)
-		out.Backup = backup
-		if err != nil {
-			if errors.Is(err, program.ErrDiverged) {
-				return nil, fmt.Errorf("session %s has a different conversation on %s than in the pane: pass --replace-session to replace it (the one there is kept as a backup file)", ins.Claude.Session, s.host)
+	sessionID := ""
+	switch {
+	case ins.Claude != nil:
+		sessionID = ins.Claude.Session
+		if path := have[wire.TeleportTranscript]; path != "" {
+			_, backup, err := program.InstallTranscript(l.claudeDir, l.dir, ins.Claude.Session, path, p.Force)
+			out.Backup = backup
+			if err != nil {
+				if errors.Is(err, program.ErrDiverged) {
+					return nil, fmt.Errorf("session %s has a different conversation on %s than in the pane: pass --replace-session to replace it (the one there is kept as a backup file)", ins.Claude.Session, s.host)
+				}
+				return nil, err
 			}
-			return nil, err
+			resume = true
 		}
-		resume = true
+	case ins.Codex != nil:
+		sessionID = ins.Codex.Session
+		if path := have[wire.TeleportTranscript]; path != "" {
+			_, backup, err := program.InstallCodexSession(l.codexDir, ins.Codex.RelPath, ins.Codex.Session, path, p.Force)
+			out.Backup = backup
+			if err != nil {
+				if errors.Is(err, program.ErrDiverged) {
+					return nil, fmt.Errorf("session %s has a different conversation on %s than in the pane: pass --replace-session to replace it (the one there is kept as a backup file)", ins.Codex.Session, s.host)
+				}
+				return nil, err
+			}
+			resume = true
+		}
+	case ins.Agy != nil:
+		sessionID = ins.Agy.Session
+		if path := have[wire.TeleportTranscript]; path != "" {
+			_, backup, err := program.InstallAgyConversation(ctx, l.agyDir, ins.Agy.Session, path, have[wire.TeleportAnnotation], p.Force)
+			out.Backup = backup
+			if err != nil {
+				if errors.Is(err, program.ErrDiverged) {
+					return nil, fmt.Errorf("session %s has a different conversation on %s than in the pane: pass --replace-session to replace it (the one there is kept as a backup file)", ins.Agy.Session, s.host)
+				}
+				return nil, err
+			}
+			resume = true
+		}
 	}
 	// A step that fails from here on must still say where the conversation
 	// that was replaced went: a second attempt finds nothing to replace.
@@ -626,7 +758,7 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 		if out.Backup == "" {
 			return err
 		}
-		return fmt.Errorf("%w. The conversation that session %s had on %s was replaced all the same; it is kept as %s", err, ins.Claude.Session, s.host, out.Backup)
+		return fmt.Errorf("%w. The conversation that session %s had on %s was replaced all the same; it is kept as %s", err, sessionID, s.host, out.Backup)
 	}
 	if g := ins.Git; g != nil {
 		if g.Snapshot == "" {
@@ -650,6 +782,7 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 	keepHistory := false
 	var typed string
 	var agent []string
+	var waitKind program.Kind
 	switch ins.Kind {
 	case wire.TeleportKindShell:
 		if path := have[wire.TeleportHistory]; path != "" {
@@ -664,11 +797,29 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 		if resume {
 			agent = append(agent, "--resume", ins.Claude.Session)
 		}
+		waitKind = program.KindClaude
+	case wire.TeleportKindCodex:
+		if l.codexEnv {
+			nw.Env = map[string]string{"CODEX_HOME": l.codexDir}
+		}
+		agent = []string{"codex"}
+		if resume {
+			agent = append(agent, "resume", "-C", l.dir, ins.Codex.Session)
+		}
+		waitKind = program.KindCodex
+	case wire.TeleportKindAgy:
+		agent = []string{agyCommandName()}
+		if resume {
+			agent = append(agent, "--resume", ins.Agy.Session)
+		}
+		waitKind = program.KindAgy
+	}
+	if len(agent) > 0 {
 		if ins.RootShell {
 			// The agent was started from a prompt, so it is started from
 			// one here: the user's shell finds it as it would when typed,
 			// and is there when the agent exits.
-			typed = strings.Join(agent, " ")
+			typed = shellJoinArgs(agent)
 		} else {
 			nw.Command = append([]string{exe, teleportRunCommand, "--"}, agent...)
 		}
@@ -689,15 +840,18 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 		}
 	}
 	// The scrollback stays for the pane's first process, which removes it.
-	for name, path := range have {
-		if name != wire.TeleportHistory || !keepHistory {
-			_ = os.Remove(path)
+	if keepHistory {
+		for name, path := range have {
+			if name != wire.TeleportHistory {
+				_ = os.Remove(path)
+			}
 		}
+	} else {
+		_ = os.RemoveAll(stage)
 	}
-	_ = os.Remove(stage)
-	if ins.Kind == wire.TeleportKindClaude {
-		out.Resume = strings.Join(agent, " ")
-		out.Started = s.waitForAgent(ctx, res.Pane)
+	if waitKind != "" {
+		out.Resume = shellJoinArgs(agent)
+		out.Started = s.waitForAgent(ctx, res.Pane, waitKind)
 	}
 	return out, nil
 }
@@ -705,14 +859,14 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 // agentStartWait is how long an agent gets to appear in its new pane.
 var agentStartWait = 10 * time.Second
 
-// waitForAgent reports whether Claude Code came up in a pane. Typing its
+// waitForAgent reports whether an agent of kind came up in a pane. Typing its
 // command into a new shell can fail in ways nobody sees: startup files that
 // read the terminal, or a machine where the agent is not installed.
-func (s *Server) waitForAgent(ctx context.Context, pane string) bool {
+func (s *Server) waitForAgent(ctx context.Context, pane string, kind program.Kind) bool {
 	deadline := time.Now().Add(agentStartWait)
 	for {
 		if _, tty, _, err := s.paneFacts(ctx, pane); err == nil {
-			if procs, err := program.List(ctx, tty); err == nil && program.Has(procs, program.KindClaude) {
+			if procs, err := program.List(ctx, tty); err == nil && program.Has(procs, kind) {
 				return true
 			}
 		}
@@ -720,6 +874,36 @@ func (s *Server) waitForAgent(ctx context.Context, pane string) bool {
 			return false
 		}
 	}
+}
+
+// agyCommandName picks the executable name to invoke Antigravity CLI with:
+// `agy` when installed (the standard CLI wrapper), else `antigravity` when only
+// that binary is on PATH.
+func agyCommandName() string {
+	if _, err := exec.LookPath("agy"); err == nil {
+		return "agy"
+	}
+	if _, err := exec.LookPath("antigravity"); err == nil {
+		return "antigravity"
+	}
+	return "agy"
+}
+
+var safeShellArgRE = regexp.MustCompile(`^[A-Za-z0-9_./:@+-]+$`)
+
+// shellJoinArgs formats argv for typing into a shell prompt or printing as a
+// resume command, single-quoting only arguments that contain spaces or shell
+// metacharacters.
+func shellJoinArgs(args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if safeShellArgRE.MatchString(a) {
+			parts[i] = a
+		} else {
+			parts[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // stillExported checks that the pane of an export is the one named and still

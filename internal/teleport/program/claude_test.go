@@ -195,12 +195,93 @@ func TestFindClaudeSession(t *testing.T) {
 			t.Error("want error")
 		}
 	})
+	t.Run("sibling dot-claude dir fallback when env lacks CLAUDE_CONFIG_DIR", func(t *testing.T) {
+		personal := filepath.Join(home, ".claude.personal")
+		write(t, filepath.Join(personal, "sessions", "77.json"), sessionJSON(id1, "/w/personal", "idle"))
+		tr := filepath.Join(personal, "projects", "-w-personal", id1+".jsonl")
+		write(t, tr, "")
+		s, err := FindClaudeSession(77, "claude", nil, noEnv, home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.ID != id1 || s.ConfigDir != personal || !s.ConfigSet || s.Transcript != tr {
+			t.Fatalf("got %+v, want personal dir %s", s, personal)
+		}
+	})
+}
+
+func TestParseProcArgs2(t *testing.T) {
+	// Build a synthetic kern.procargs2 buffer: argc=2, exec_path, NUL padding,
+	// argv[0], argv[1], env[0], env[1], empty terminator, apple vars.
+	var buf []byte
+	buf = append(buf, 2, 0, 0, 0) // argc = 2 (little-endian)
+	buf = append(buf, "/opt/bin/claude\x00\x00\x00"...)
+	buf = append(buf, "claude\x00--resume\x00"...)
+	buf = append(buf, "CLAUDE_CONFIG_DIR=/Users/me/.claude.personal\x00"...)
+	buf = append(buf, "WITH_EQUALS=a=b=c\x00"...)
+	buf = append(buf, "\x00executable_path=/opt/bin/claude\x00"...)
+
+	env, err := parseProcArgs2(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["CLAUDE_CONFIG_DIR"] != "/Users/me/.claude.personal" || env["WITH_EQUALS"] != "a=b=c" {
+		t.Fatalf("env = %v", env)
+	}
+	if _, leaked := env["executable_path"]; leaked {
+		t.Fatalf("apple_vars leaked into env: %v", env)
+	}
 }
 
 func TestProcessEnv(t *testing.T) {
-	if runtime.GOOS != "linux" {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		if _, err := ProcessEnv(os.Getpid()); !errors.Is(err, ErrNoProcessEnv) {
 			t.Errorf("got %v", err)
+		}
+		return
+	}
+	if runtime.GOOS == "darwin" {
+		// On macOS, test binaries are non-SIP so ProcessEnv reads our own
+		// process environment (and any non-SIP child such as claude/codex/agy).
+		t.Setenv("TELEPANE_TEST_VAR", "hello=world")
+		// Spawn a copy of the test binary itself (non-SIP!) sleeping briefly?
+		// Reading our own PID directly verifies kern.procargs2 against live
+		// process startup env (PATH / HOME / etc.).
+		env, err := ProcessEnv(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env["PATH"] == "" && env["HOME"] == "" {
+			t.Fatalf("ProcessEnv(self) returned empty env: %v", env)
+		}
+		// Verify a non-SIP child receives custom env vars through ProcessEnv.
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, "-test.run=^TestProcessEnvChild$")
+		cmd.Env = append(os.Environ(), "TELEPANE_PROCENV_CHILD=1", "CLAUDE_CONFIG_DIR=/tmp/custom.claude")
+		pr, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}()
+		buf := make([]byte, 16)
+		if _, err := pr.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		cenv, err := ProcessEnv(cmd.Process.Pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cenv["CLAUDE_CONFIG_DIR"]; got != "/tmp/custom.claude" {
+			t.Errorf("child CLAUDE_CONFIG_DIR = %q, want /tmp/custom.claude", got)
 		}
 		return
 	}
@@ -229,6 +310,16 @@ func TestProcessEnv(t *testing.T) {
 	if env["TELEPANE_TEST_VAR"] != "hello=world" {
 		t.Errorf("env = %v", env["TELEPANE_TEST_VAR"])
 	}
+}
+
+// TestProcessEnvChild is spawned by TestProcessEnv on macOS as a non-SIP child
+// process whose environment ProcessEnv reads via kern.procargs2.
+func TestProcessEnvChild(t *testing.T) {
+	if os.Getenv("TELEPANE_PROCENV_CHILD") == "" {
+		return
+	}
+	_, _ = os.Stdout.WriteString("ready\n")
+	time.Sleep(10 * time.Second)
 }
 
 func TestInstallTranscript(t *testing.T) {

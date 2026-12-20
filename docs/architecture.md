@@ -46,7 +46,7 @@ the last frame it sent. A burst of output on the remote cannot delay keystrokes.
 | `internal/install` | Atomic replacement of an executable, platform and checksum checks, release archive extraction. |
 | `internal/release` | Fetches telepane binaries from GitHub releases (gh or API) or builds them from source. |
 | `internal/teleport/gitsync` | Moves the uncommitted state of a git work tree: snapshot, bundle, apply. Shells out to `git`. |
-| `internal/teleport/program` | Finds what runs in the foreground of a pane, and finds, compares and installs Claude Code transcripts. |
+| `internal/teleport/program` | Finds what runs in the foreground of a pane, and finds, compares and installs Claude Code, Codex and Antigravity sessions. |
 | `internal/teleport/history` | Captures a pane's scrollback as self-contained lines, and replays it into a terminal. |
 | `internal/tmuxtest` | Test helper that starts an isolated tmux server. |
 
@@ -564,8 +564,10 @@ decides the kind: a shell with a command running is that command, which is
 refused. A command line
 is a shell when its first word is `sh`, `bash`, `zsh`, `fish`, `dash`, `ksh`,
 `mksh`, `tcsh`, `csh`, `nu`, `elvish` or `xonsh` (a leading `-` of a login
-shell is dropped), and Claude Code when it is `claude` or `node` or `bun` with
-`claude` or a path with `/@anthropic-ai/claude-code/` as the script.
+shell is dropped); Claude Code when it is `claude` or `node`/`bun` with
+`claude` or `/@anthropic-ai/claude-code/`; Codex when it is `codex` or
+`node`/`bun` with `codex` or `/@openai/codex/`; and Antigravity when it is
+`antigravity` or `agy`.
 
 **The ignore-pid rule.** `telepane teleport` is typed in the pane it moves, so
 at the time of the request the foreground is `telepane` itself. The client sends
@@ -606,10 +608,12 @@ Claude Code keeps `<config>/sessions/<pid>.json` for each running process, with
 the first to find the second.
 
 - `<config>` is `CLAUDE_CONFIG_DIR` in the process's environment, else
-  `~/.claude`. The environment is read from `/proc/<pid>/environ`, which only
-  Linux allows. Where it cannot be read (macOS) the daemon's own
-  `CLAUDE_CONFIG_DIR` is used, which is right only when the daemon was
-  started with the variable the agent has. A relative directory is refused.
+  `~/.claude`. The environment is read from `/proc/<pid>/environ` on Linux and
+  `kern.procargs2` on macOS. Where it cannot be read (or lacks the variable),
+  telepane falls back to the daemon's `CLAUDE_CONFIG_DIR` and, if no session
+  file is found in `~/.claude`, checks sibling `~/.claude*` directories (such
+  as `~/.claude.personal`) for `sessions/<pid>.json`. A relative directory is
+  refused.
 - `<slug>` is the `cwd` with every character outside `A-Za-z0-9` replaced by
   `-`, per UTF-16 code unit because Claude Code is JavaScript: a character
   outside the BMP becomes two dashes. The transcript is looked up there
@@ -652,6 +656,22 @@ When the source used the default, it is the target daemon's own
 `CLAUDE_CONFIG_DIR` if that is set to an absolute path, since the daemon is
 what a new pane inherits from, else `~/.claude`. Whenever the directory is not
 the default one, the new pane is started with the variable set.
+
+### Codex sessions
+
+Codex stores each session as a rollout file under `<codex_home>/sessions/YYYY/MM/DD/rollout-<timestamp>-<id>.jsonl`, where `<codex_home>` is `CODEX_HOME` (same env/fallback rules as `CLAUDE_CONFIG_DIR`), else `~/.codex`.
+
+- `program.FindCodexSession` resolves the session id from `codex resume`/`fork` CLI arguments first, then open file descriptors of the `codex` process (Linux `/proc/<pid>/fd`, macOS `lsof`), and finally open non-subagent rollouts held by Codex's shared `app-server-daemon` (`daemon.pid`) whose `session_meta.cwd` matches the pane's directory (refusing if several active sessions share that directory).
+- Busy state is read from the rollout's last `event_msg` (`task_started` vs `task_complete`/`turn_aborted`).
+- On the target, `InstallCodexSession` places the rollout at an existing path for `<id>` or at the source's relative path under `sessions/`, applying the same identical/prefix/diverged + `.bak` rules as Claude Code, and starts `codex resume -C <target_dir> <id>` so Codex uses the target directory without an interactive directory-mismatch prompt.
+
+### Antigravity (`agy`) sessions
+
+Antigravity CLI stores each conversation as a WAL-mode SQLite database at `~/.gemini/antigravity-cli/conversations/<id>.db`, an optional title file at `annotations/<id>.pbtxt`, active presence locks at `presence/<id>.lock`, and summary/status rows in `conversation_summaries.db`.
+
+- `program.FindAgySession` finds `<id>` from the process's open `presence/<id>.lock` (else open `conversations/<id>.db`), falling back to `--resume`/`-r`/`--conversation` in its arguments, and reads `status`, `not_fully_idle` and `workspace_uris` from `conversation_summaries.db` (read-only).
+- On export, `ExportAgyDB` takes a consistent SQLite backup (via `sqlite3 .backup` or `python3` stdlib `sqlite3`) and converts the snapshot to `DELETE` journal mode so it travels as a single self-contained blob (`transcript`) without leaving `-wal`/`-shm` sidecars. `AgyStamp` stamps both `.db` and `.db-wal` so `teleport-finish` catches uncheckpointed turns.
+- On import, `InstallAgyConversation` compares `steps` rows via SQLite (leaving identical conversations alone, replacing prefix continuations cleanly for round-trips, and refusing diverged ones unless `--replace-session` with a `.bak` backup), removes stale `-wal`/`-shm` files before renaming the database into place, installs the optional `annotation` blob, and starts `agy --resume <id>`.
 
 ### The work tree
 

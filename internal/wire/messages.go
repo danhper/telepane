@@ -289,6 +289,8 @@ const (
 const (
 	TeleportKindShell  = "shell"
 	TeleportKindClaude = "claude"
+	TeleportKindCodex  = "codex"
+	TeleportKindAgy    = "agy"
 )
 
 // The parts of a teleport that travel as files, in TeleportBlob.Name.
@@ -298,8 +300,12 @@ const (
 	// TeleportHistory is the pane's scrollback, ready to be written to a
 	// terminal.
 	TeleportHistory = "history"
-	// TeleportTranscript is the agent's conversation file.
+	// TeleportTranscript is the agent's conversation file (Claude Code JSONL,
+	// Codex rollout JSONL, or Antigravity conversation SQLite DB).
 	TeleportTranscript = "transcript"
+	// TeleportAnnotation is an optional metadata file alongside the agent's
+	// conversation (such as Antigravity's annotations/<id>.pbtxt).
+	TeleportAnnotation = "annotation"
 )
 
 // Limits of the teleport methods.
@@ -528,6 +534,32 @@ type TeleportClaude struct {
 	Busy bool `cbor:"4,keyasint,omitempty"`
 }
 
+// TeleportCodex describes the Codex session of a pane.
+type TeleportCodex struct {
+	// Session is the session id (UUID), the argument of `codex resume`.
+	Session string `cbor:"1,keyasint"`
+	// ConfigDir is the source's CODEX_HOME, and ConfigSet whether CODEX_HOME
+	// named it rather than the default (~/.codex).
+	ConfigDir string `cbor:"2,keyasint,omitempty"`
+	ConfigSet bool   `cbor:"3,keyasint,omitempty"`
+	// Busy reports that the agent was working when it was inspected.
+	Busy bool `cbor:"4,keyasint,omitempty"`
+	// RelPath is the rollout path relative to <config_dir>/sessions with
+	// forward slashes (for example "2026/12/13/rollout-...-<id>.jsonl").
+	RelPath string `cbor:"5,keyasint,omitempty"`
+}
+
+// TeleportAgy describes the Antigravity CLI (agy) conversation of a pane.
+type TeleportAgy struct {
+	// Session is the conversation id (UUID), the argument of `agy --resume`.
+	Session string `cbor:"1,keyasint"`
+	// Busy reports that the agent was working when it was inspected.
+	Busy bool `cbor:"2,keyasint,omitempty"`
+	// ConfigDir is the source's Antigravity data directory when non-default.
+	ConfigDir string `cbor:"3,keyasint,omitempty"`
+	ConfigSet bool   `cbor:"4,keyasint,omitempty"`
+}
+
 // TeleportInspectParams are the parameters of MethodTeleportInspect, and with
 // Have set also of MethodTeleportExport.
 type TeleportInspectParams struct {
@@ -549,7 +581,8 @@ type TeleportInspectParams struct {
 // TeleportInspectResult says what a pane runs and where. It is the result of
 // MethodTeleportInspect.
 type TeleportInspectResult struct {
-	// Kind is TeleportKindShell or TeleportKindClaude.
+	// Kind is TeleportKindShell, TeleportKindClaude, TeleportKindCodex or
+	// TeleportKindAgy.
 	Kind string `cbor:"1,keyasint"`
 	// Dir is the pane's working directory and Home the user's home, both on
 	// the source machine.
@@ -560,7 +593,9 @@ type TeleportInspectResult struct {
 	Claude *TeleportClaude `cbor:"5,keyasint,omitempty"`
 	// RootShell reports that the pane's first process is a shell, so that an
 	// agent in it was started from a prompt.
-	RootShell bool `cbor:"6,keyasint,omitempty"`
+	RootShell bool           `cbor:"6,keyasint,omitempty"`
+	Codex     *TeleportCodex `cbor:"7,keyasint,omitempty"`
+	Agy       *TeleportAgy   `cbor:"8,keyasint,omitempty"`
 }
 
 // TeleportBlob names one file of an export and its size.

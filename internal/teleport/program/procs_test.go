@@ -122,6 +122,45 @@ func TestDetect(t *testing.T) {
 			want: &Program{KindClaude, 300, "claude", true, nil},
 		},
 		{
+			name: "codex from a shell with helper child",
+			procs: []Proc{
+				{100, 1, 100, 300, "zsh"},
+				{300, 100, 300, 300, "/opt/homebrew/bin/codex resume 11111111-2222-4333-8444-555555555555"},
+				{301, 300, 301, 300, "node helper.js"},
+			},
+			pane: 100,
+			want: &Program{KindCodex, 300, "codex", true, nil},
+		},
+		{
+			name: "codex via node package",
+			procs: []Proc{
+				{100, 1, 100, 300, "zsh"},
+				{300, 100, 300, 300, "node /usr/lib/node_modules/@openai/codex/bin/codex.js"},
+			},
+			pane: 100,
+			want: &Program{KindCodex, 300, "codex", true, nil},
+		},
+		{
+			name: "antigravity binary from a shell",
+			procs: []Proc{
+				{100, 1, 100, 300, "-zsh"},
+				{300, 100, 300, 300, "/opt/homebrew/Caskroom/antigravity-cli/1.5.31/antigravity"},
+				{301, 300, 301, 300, "mcp-server"},
+			},
+			pane: 100,
+			want: &Program{KindAgy, 300, "agy", true, nil},
+		},
+		{
+			name: "agy as first process with telepane run from tool",
+			procs: []Proc{
+				{100, 1, 100, 100, "agy --resume 11111111-2222-4333-8444-555555555555"},
+				{200, 100, 200, 100, "sh -c telepane teleport"},
+				{201, 200, 200, 100, "telepane teleport"},
+			},
+			pane: 100, ign: 201,
+			want: &Program{KindAgy, 100, "agy", false, nil},
+		},
+		{
 			name: "claude via bun and claude script",
 			procs: []Proc{
 				{100, 1, 100, 300, "zsh"},
