@@ -669,9 +669,9 @@ Codex stores each session as a rollout file under `<codex_home>/sessions/YYYY/MM
 
 Antigravity CLI stores each conversation as a WAL-mode SQLite database at `~/.gemini/antigravity-cli/conversations/<id>.db`, an optional title file at `annotations/<id>.pbtxt`, active presence locks at `presence/<id>.lock`, and summary/status rows in `conversation_summaries.db`.
 
-- `program.FindAgySession` finds `<id>` from the process's open `presence/<id>.lock` (else open `conversations/<id>.db`), falling back to `--resume`/`-r`/`--conversation` in its arguments, and reads `status`, `not_fully_idle` and `workspace_uris` from `conversation_summaries.db` (read-only).
+- `program.FindAgySession` finds `<id>` from the process's open `presence/<id>.lock` (else open `conversations/<id>.db`), falling back to `--resume`/`-r`/`--conversation` in its arguments, and reads `status`, `not_fully_idle` and the first existing `workspace_uris` directory from `conversation_summaries.db` (read-only), falling back to tmux's `#{pane_current_path}` when none exists locally.
 - On export, `ExportAgyDB` takes a consistent SQLite backup (via `sqlite3 .backup` or `python3` stdlib `sqlite3`) and converts the snapshot to `DELETE` journal mode so it travels as a single self-contained blob (`transcript`) without leaving `-wal`/`-shm` sidecars. `AgyStamp` stamps both `.db` and `.db-wal` so `teleport-finish` catches uncheckpointed turns.
-- On import, `InstallAgyConversation` compares `steps` rows via SQLite (leaving identical conversations alone, replacing prefix continuations cleanly for round-trips, and refusing diverged ones unless `--replace-session` with a `.bak` backup), removes stale `-wal`/`-shm` files before renaming the database into place, installs the optional `annotation` blob, and starts `agy --resume <id>`.
+- On import, `InstallAgyConversation` compares `steps` rows via SQLite (leaving identical conversations alone, replacing prefix continuations cleanly for round-trips, and refusing diverged ones unless `--replace-session` with a `.bak` backup), rewrites workspace URIs in `trajectory_metadata_blob` to the target directory so Antigravity runs commands in the target workspace, removes stale `-wal`/`-shm` files before renaming the database into place, installs the optional `annotation` blob, and starts `agy --resume <id>`. Before `teleport-finish` kills or respawns an agent pane, it sends `SIGTERM` to the agent process and waits briefly so it can flush state and locks cleanly.
 
 ### The work tree
 
@@ -890,7 +890,10 @@ Order of what changes things on the target, and what a failure leaves:
 7. Import, agent: the window exists but the agent did not start in 10 s. The
    client leaves the old pane running and prints how to resume.
 8. Finish on the source: the daemon checks that the pane is still what was
-   exported, and then kills it or turns it into a viewer.
+   exported, sends `SIGTERM` to an agent process to let it flush state cleanly,
+   and then kills the pane or turns it into a viewer (tagging the pane with
+   `@telepane_target` and, for a single-pane window, tagging and renaming the
+   window to `<name>@<host>` like `telepane open`).
 
 **What the client does.** When the target's import answers
 with an error, the target has given up: the client drops the files on both

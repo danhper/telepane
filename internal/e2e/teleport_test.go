@@ -1215,6 +1215,7 @@ func TestTeleportDefaultHostAndViewerRoundTrip(t *testing.T) {
 	c := w.src.srv.AttachClient("main", 80, 24)
 	_ = c
 	win := w.src.srv.Display(pane, "#{window_id}")
+	w.src.srv.Run("rename-window", "-t", win, "mywork")
 	w.src.srv.Run("select-window", "-t", win)
 
 	// Move local pane using teleport.default_host (no --to, no --addr).
@@ -1248,10 +1249,18 @@ func TestTeleportDefaultHostAndViewerRoundTrip(t *testing.T) {
 	}
 	w.dst.answers(remotePane, "REMOTE")
 
-	// The local pane became a viewer with @telepane_target set to bravo:%N.
+	// The local pane became a viewer with @telepane_target set to bravo:%N,
+	// and the single-pane window was tagged and renamed to mywork@bravo.
 	w.src.srv.Eventually("viewer @telepane_target to be set", func() bool {
 		out, err := w.src.srv.TryRun("show-options", "-p", "-v", "-t", pane, "@telepane_target")
 		return err == nil && strings.TrimSpace(out) == "bravo:"+remotePane
+	})
+	w.src.srv.Eventually("window @telepane_target and name to be updated", func() bool {
+		opt, err := w.src.srv.TryRun("show-options", "-w", "-v", "-t", win, "@telepane_target")
+		if err != nil || strings.TrimSpace(opt) != "bravo:"+remotePane {
+			return false
+		}
+		return w.src.srv.Display(win, "#{window_name}") == "mywork@bravo"
 	})
 
 	// Teleport the local viewer pane back to this machine by naming the local
@@ -1435,7 +1444,7 @@ func TestTeleportAgyFromPrompt(t *testing.T) {
 	w.src.startAgy(pane, "--title", "TeleportTest")
 
 	got := w.ok(w.teleport(pane))
-	w.dst.waitText(got, `fakeagy resumed `+sessionUUID+` steps=2 cwd=`+w.dstRepo+` ann=title:"TeleportTest"`)
+	w.dst.waitText(got, `fakeagy resumed `+sessionUUID+` steps=2 cwd=`+w.dstRepo+` ws=file://`+w.dstRepo+` ann=title:"TeleportTest"`)
 	w.moved()
 	w.dst.srv.Run("send-keys", "-t", got, "C-d")
 	w.dst.answers(got, "AFTER")

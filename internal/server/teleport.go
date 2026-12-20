@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/danhper/telepane/internal/config"
@@ -201,8 +202,10 @@ func (s *Server) inspect(ctx context.Context, p wire.TeleportInspectParams) (*in
 			return nil, errors.New("the agent in the pane is working: wait until it is idle, or pass --force to move it anyway and lose the turn in progress")
 		}
 		// The directory the session was started in names its transcript,
-		// and the agent may have moved since.
-		if sess.Cwd != "" {
+		// and the agent may have moved since. Only use it when it exists on
+		// this machine (a resumed session moved from another OS may still
+		// carry the other machine's path).
+		if dirExists(sess.Cwd) {
 			ins.res.Dir = sess.Cwd
 		} else {
 			sess.Cwd = cwd
@@ -221,7 +224,7 @@ func (s *Server) inspect(ctx context.Context, p wire.TeleportInspectParams) (*in
 		if sess.Busy && !p.Force {
 			return nil, errors.New("the agent in the pane is working: wait until it is idle, or pass --force to move it anyway and lose the turn in progress")
 		}
-		if sess.Cwd != "" {
+		if dirExists(sess.Cwd) {
 			ins.res.Dir = sess.Cwd
 		} else {
 			sess.Cwd = cwd
@@ -239,7 +242,7 @@ func (s *Server) inspect(ctx context.Context, p wire.TeleportInspectParams) (*in
 		if sess.Busy && !p.Force {
 			return nil, errors.New("the agent in the pane is working: wait until it is idle, or pass --force to move it anyway and lose the turn in progress")
 		}
-		if sess.Cwd != "" {
+		if dirExists(sess.Cwd) {
 			ins.res.Dir = sess.Cwd
 		} else {
 			sess.Cwd = cwd
@@ -741,7 +744,14 @@ func (s *Server) teleportImport(ctx context.Context, p wire.TeleportImportParams
 	case ins.Agy != nil:
 		sessionID = ins.Agy.Session
 		if path := have[wire.TeleportTranscript]; path != "" {
-			_, backup, err := program.InstallAgyConversation(ctx, l.agyDir, ins.Agy.Session, path, have[wire.TeleportAnnotation], p.Force)
+			pathMap := map[string]string{ins.Dir: l.dir}
+			if ins.Git != nil && ins.Git.Root != "" && l.root != "" {
+				pathMap[ins.Git.Root] = l.root
+			}
+			if home, err := s.home(); err == nil && ins.Home != "" && home != "" {
+				pathMap[ins.Home] = home
+			}
+			_, backup, err := program.InstallAgyConversation(ctx, l.agyDir, ins.Agy.Session, path, have[wire.TeleportAnnotation], pathMap, p.Force)
 			out.Backup = backup
 			if err != nil {
 				if errors.Is(err, program.ErrDiverged) {
@@ -910,37 +920,66 @@ func shellJoinArgs(args []string) string {
 // runs what was exported. Minutes can pass between the export and the end of
 // a teleport, and whatever was started in the pane meanwhile, an editor or
 // another turn of the agent, exists nowhere else.
-func (s *Server) stillExported(ctx context.Context, p wire.TeleportFinishParams) error {
+func (s *Server) stillExported(ctx context.Context, p wire.TeleportFinishParams) (teleportMetaFile, error) {
 	dir, err := s.teleportPath(p.ID)
 	if err != nil {
-		return err
+		return teleportMetaFile{}, err
 	}
 	var m teleportMetaFile
 	raw, err := os.ReadFile(filepath.Join(dir, teleportMeta))
 	if err != nil || json.Unmarshal(raw, &m) != nil || m.Pane != p.Pane {
-		return fmt.Errorf("this daemon has no export of pane %s (it expired or was finished): the pane was left as it is", p.Pane)
+		return teleportMetaFile{}, fmt.Errorf("this daemon has no export of pane %s (it expired or was finished): the pane was left as it is", p.Pane)
 	}
 	if p.Force {
-		return nil
+		return m, nil
 	}
 	changed := func(what string) error {
 		return fmt.Errorf("pane %s changed while it was being moved (%s): it was left running, and its copy runs as well", p.Pane, what)
 	}
 	ins, err := s.inspect(ctx, wire.TeleportInspectParams{Pane: p.Pane, IgnorePID: p.IgnorePID})
 	if err != nil {
-		return changed(err.Error())
+		return teleportMetaFile{}, changed(err.Error())
 	}
 	now, err := ins.meta(p.Pane)
 	if err != nil {
-		return changed(err.Error())
+		return teleportMetaFile{}, changed(err.Error())
 	}
 	switch {
 	case now.Kind != m.Kind || now.PID != m.PID:
-		return changed("it runs another program now")
+		return teleportMetaFile{}, changed("it runs another program now")
 	case now.Stamp != m.Stamp:
-		return changed("the agent's conversation went on")
+		return teleportMetaFile{}, changed("the agent's conversation went on")
 	}
-	return nil
+	return m, nil
+}
+
+// stopAgentGracefully sends SIGTERM to an exported agent process and waits
+// briefly for it to flush state (such as SQLite WALs, lock files, and session
+// files) before tmux kills or respawns its pane.
+func stopAgentGracefully(ctx context.Context, m teleportMetaFile) {
+	if m.Kind == "" || m.Kind == wire.TeleportKindShell || m.PID <= 1 || m.PID == os.Getpid() {
+		return
+	}
+	if err := syscall.Kill(m.PID, syscall.SIGTERM); err != nil {
+		return
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(m.PID, 0); err != nil {
+			return
+		}
+		if !sleep(ctx, 25*time.Millisecond) {
+			return
+		}
+	}
+}
+
+func dirExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
 }
 
 // teleportFinish drops what this daemon kept for a teleport, and on the
@@ -957,26 +996,62 @@ func (s *Server) teleportFinish(ctx context.Context, p wire.TeleportFinishParams
 	}
 	// One lock over the check and the removal: of two requests to finish
 	// the same teleport, the second finds no export and leaves the pane.
+	var meta teleportMetaFile
 	s.tpMu.Lock()
 	if p.Pane != "" {
-		if err := s.stillExported(ctx, p); err != nil {
+		var err error
+		if meta, err = s.stillExported(ctx, p); err != nil {
 			s.tpMu.Unlock()
 			return err
 		}
 	}
 	s.dropTeleport(p.ID)
 	s.tpMu.Unlock()
-	switch {
-	case p.Pane == "":
+	if p.Pane == "" {
 		return nil
-	case p.Viewer == "":
-		_, err := s.o.Target.Run(ctx, "kill-pane", "-t", p.Pane)
-		return err
+	}
+	if p.Viewer == "" {
+		stopAgentGracefully(ctx, meta)
+		if _, err := s.o.Target.Run(ctx, "kill-pane", "-t", p.Pane); err != nil {
+			// If the agent was the pane's root process, SIGTERM may have
+			// already closed the pane.
+			if strings.Contains(err.Error(), "can't find pane") {
+				return nil
+			}
+			return err
+		}
+		return nil
 	}
 	exe, err := s.o.Install.withDefaults().Executable()
 	if err != nil {
 		return fmt.Errorf("cannot find this daemon's binary: %w", err)
 	}
+	// Capture window info before stopping/respawning the pane so tmux's
+	// automatic-rename does not replace the window name with "telepane" first.
+	var winID, winName string
+	if out, err := s.o.Target.Run(ctx, "display-message", "-p", "-t", p.Pane, "#{window_panes}\t#{window_id}\t#{window_name}"); err == nil {
+		f := strings.SplitN(out, "\t", 3)
+		if len(f) == 3 && f[0] == "1" && f[1] != "" {
+			winID, winName = f[1], f[2]
+		}
+	}
+	// Keep the pane alive across graceful SIGTERM when the agent is the pane's
+	// first process so respawn-pane still finds it.
+	restoreRemain := "" // "" = untouched, "unset" = -pu, else previous pane value
+	if meta.Kind != "" && meta.Kind != wire.TeleportKindShell {
+		prev, err := s.o.Target.Run(ctx, "show-options", "-p", "-v", "-t", p.Pane, "remain-on-exit")
+		prev = strings.TrimSpace(prev)
+		if err != nil || prev == "" {
+			if _, err := s.o.Target.Run(ctx, "set-option", "-p", "-t", p.Pane, "remain-on-exit", "on"); err == nil {
+				restoreRemain = "unset"
+			}
+		} else if prev != "on" {
+			if _, err := s.o.Target.Run(ctx, "set-option", "-p", "-t", p.Pane, "remain-on-exit", "on"); err == nil {
+				restoreRemain = prev
+			}
+		}
+	}
+	stopAgentGracefully(ctx, meta)
 	args := []string{"respawn-pane", "-k", "-t", p.Pane}
 	// The viewer must find the same config and host cache as this daemon.
 	for _, k := range []string{config.EnvConfig, config.EnvRuntimeDir} {
@@ -989,15 +1064,50 @@ func (s *Server) teleportFinish(ctx context.Context, p wire.TeleportFinishParams
 		args = append(args, "--addr", p.ViewerAddr)
 	}
 	args = append(args, "--", p.Viewer)
-	if _, err = s.o.Target.Run(ctx, args...); err != nil {
+	_, err = s.o.Target.Run(ctx, args...)
+	switch restoreRemain {
+	case "":
+	case "unset":
+		_, _ = s.o.Target.Run(ctx, "set-option", "-pu", "-t", p.Pane, "remain-on-exit")
+	default:
+		_, _ = s.o.Target.Run(ctx, "set-option", "-p", "-t", p.Pane, "remain-on-exit", restoreRemain)
+	}
+	if err != nil {
 		return err
 	}
 	// Mark the pane as a viewer so that another teleport (and notifications)
-	// can find the remote pane it shows, even before the viewer starts.
-	if key := viewerTargetKey(p.Viewer, p.ViewerAddr); key != "" {
+	// can find the remote pane it shows, even before the viewer starts. For a
+	// single-pane window, also tag and rename the window like `telepane open`
+	// does so the tab reflects the destination host.
+	key := viewerTargetKey(p.Viewer, p.ViewerAddr)
+	if key != "" {
 		_, _ = s.o.Target.Run(ctx, "set-option", "-p", "-t", p.Pane, "@telepane_target", key)
 	}
+	if winID != "" {
+		if key != "" {
+			_, _ = s.o.Target.Run(ctx, "set-option", "-w", "-t", winID, "@telepane_target", key)
+		}
+		if host := viewerTargetHost(p.Viewer); host != "" {
+			base := winName
+			if at := strings.LastIndexByte(base, '@'); at > 0 {
+				base = base[:at]
+			}
+			if base == "" {
+				base = p.Pane
+			}
+			_, _ = s.o.Target.Run(ctx, "rename-window", "-t", winID, base+"@"+host)
+		}
+	}
 	return nil
+}
+
+// viewerTargetHost extracts the host prefix from "host:%N", or "" when viewer
+// is a bare pane id.
+func viewerTargetHost(viewer string) string {
+	if i := strings.LastIndexByte(viewer, ':'); i > 0 {
+		return strings.ToLower(viewer[:i])
+	}
+	return ""
 }
 
 // viewerTargetKey is the @telepane_target value for a respawned viewer pane.

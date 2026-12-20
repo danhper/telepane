@@ -412,18 +412,22 @@ What each call guarantees:
   On success, and on a refusal in the first phase, that ref is removed.
 - **`teleport-finish`** ends a teleport on whichever daemon gets it: the daemon
   removes the staging directory for `id`. It is also what the client sends to
-  the daemons when a step fails. On the source, with `pane` set, the old pane
-  is killed; with `viewer` as well it is respawned instead (`respawn-pane -k`)
-  as the daemon's own `telepane attach -- <viewer>`, with `--addr
-  <viewer_addr>` when that is set, and with `TELEPANE_CONFIG` and
+  the daemons when a step fails. On the source, with `pane` set, an exported
+  agent process is first sent `SIGTERM` (with a brief wait, keeping
+  `remain-on-exit` enabled temporarily when respawning) so it can flush state
+  cleanly; then the old pane is killed, or with `viewer` as well it is respawned
+  instead (`respawn-pane -k`) as the daemon's own `telepane attach -- <viewer>`,
+  with `--addr <viewer_addr>` when that is set, and with `TELEPANE_CONFIG` and
   `TELEPANE_RUNTIME_DIR` copied from the daemon's environment when they are
   set, so that the viewer finds the same config and host cache. `viewer` is
-  `HOST:PANE`, or `PANE` when `viewer_addr` is given. Without `pane` nothing
-  happens to any pane. The client sends `teleport-finish` to the target only
-  after a failure that is a refusal or a failed transfer: after a success the
-  target may still hold the scrollback, which the new pane's first process
-  reads and removes, and after a lost connection during `teleport-import` the
-  daemon may still be at work.
+  `HOST:PANE`, or `PANE` when `viewer_addr` is given. When respawning, the
+  daemon tags the pane with `@telepane_target` and, for a single-pane window,
+  also tags the window with `@telepane_target` and renames it to `<name>@<host>`.
+  Without `pane` nothing happens to any pane. The client sends `teleport-finish`
+  to the target only after a failure that is a refusal or a failed transfer:
+  after a success the target may still hold the scrollback, which the new pane's
+  first process reads and removes, and after a lost connection during
+  `teleport-import` the daemon may still be at work.
 
   Minutes can pass between the export and the end, so before it kills or
   respawns `pane` the source checks that the pane still runs what was
