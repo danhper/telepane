@@ -59,30 +59,31 @@ type ClaudeSession struct {
 // parseProcArgs2 parses the macOS kern.procargs2 buffer layout:
 // int32 argc, NUL-terminated exec_path + NUL padding, argc NUL-terminated
 // argv entries, followed by NUL-terminated KEY=VALUE environment entries.
-func parseProcArgs2(raw []byte) (map[string]string, error) {
+func parseProcArgs2(raw []byte) ([]string, map[string]string, error) {
 	if len(raw) < 4 {
-		return nil, errors.New("kern.procargs2 buffer too short")
+		return nil, nil, errors.New("kern.procargs2 buffer too short")
 	}
 	argc := int(binary.LittleEndian.Uint32(raw[:4]))
-	if argc < 0 {
-		return nil, fmt.Errorf("kern.procargs2 invalid argc %d", argc)
+	if argc < 0 || argc > len(raw) {
+		return nil, nil, fmt.Errorf("kern.procargs2 invalid argc %d", argc)
 	}
 	pos := 4
 	// Skip exec_path and trailing NUL alignment bytes.
 	nul := bytes.IndexByte(raw[pos:], 0)
 	if nul < 0 {
-		return map[string]string{}, nil
+		return nil, nil, errors.New("kern.procargs2 missing executable")
 	}
 	pos += nul + 1
 	for pos < len(raw) && raw[pos] == 0 {
 		pos++
 	}
-	// Skip argv[0..argc-1].
+	var args []string
 	for range argc {
 		i := bytes.IndexByte(raw[pos:], 0)
 		if i < 0 {
-			return map[string]string{}, nil
+			return nil, nil, errors.New("kern.procargs2 truncated arguments")
 		}
+		args = append(args, string(raw[pos:pos+i]))
 		pos += i + 1
 	}
 	env := make(map[string]string)
@@ -103,7 +104,7 @@ func parseProcArgs2(raw []byte) (map[string]string, error) {
 			env[k] = v
 		}
 	}
-	return env, nil
+	return args, env, nil
 }
 
 // FindClaudeSession locates the session of the claude process pid. env is
@@ -228,8 +229,8 @@ func sessionIDFromArgs(args string) string {
 
 // InstallTranscript puts the transcript read from src at
 // <configDir>/projects/<Slug(cwd)>/<id>.jsonl on this machine. An identical
-// file is left alone, a file that is a byte prefix of the new one (the
-// session went away and came back with more turns) is replaced, and any other
+// file is left alone, a file that is a byte prefix of the new one (apart
+// from Claude's exit accounting) is replaced, and any other
 // existing file is a divergence that returns ErrDiverged unless force. With
 // force the diverged file is first kept as <id>.jsonl.<UTC time>.bak, which
 // Claude Code does not list, and backup is its path ("" when none was made).
@@ -240,9 +241,14 @@ func InstallTranscript(configDir, cwd, id, src string, force bool) (path, backup
 	if !filepath.IsAbs(configDir) {
 		return "", "", fmt.Errorf("config directory %q is not absolute", configDir)
 	}
+	// Claude keeps a per-process record instead of a writer lock. An
+	// earlier --keep or failed return may have left this session live.
+	if pid := activeClaudePID(configDir, id); pid != 0 {
+		return "", "", fmt.Errorf("Claude Code session %s is already open here (pid %d): close it before retrying", id, pid)
+	}
 	dir := filepath.Join(configDir, "projects", Slug(cwd))
 	path = filepath.Join(dir, id+".jsonl")
-	backup, err = installAppendOnlyFile(path, src, force)
+	backup, err = installAppendOnlyFile(path, src, force, id)
 	if err != nil {
 		return "", "", err
 	}
@@ -253,14 +259,14 @@ func InstallTranscript(configDir, cwd, id, src string, force bool) (path, backup
 // content is left alone, an existing file that is a byte prefix of src is
 // replaced, and any other existing file returns ErrDiverged unless force is
 // set, in which case the old file is kept at <path>.<UTC time>.bak.
-func installAppendOnlyFile(path, src string, force bool) (backup string, err error) {
+func installAppendOnlyFile(path, src string, force bool, claudeID string) (backup string, err error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return "", err
 	}
 	defer in.Close()
 
-	rel, err := compareFiles(path, in)
+	rel, err := compareTranscript(path, in, claudeID)
 	switch {
 	case err != nil:
 		return "", err
@@ -268,9 +274,6 @@ func installAppendOnlyFile(path, src string, force bool) (backup string, err err
 		return "", nil
 	case rel == relDiverged && !force:
 		return "", fmt.Errorf("%w: %s", ErrDiverged, path)
-	}
-	if _, err := in.Seek(0, io.SeekStart); err != nil {
-		return "", err
 	}
 
 	dir := filepath.Dir(path)
@@ -339,9 +342,12 @@ const (
 	relDiverged
 )
 
-// compareFiles streams the existing file at path against in, which it leaves
-// at an undefined offset.
+// compareFiles streams the existing file at path against in without seeking.
 func compareFiles(path string, in *os.File) (relation, error) {
+	return compareTranscript(path, in, "")
+}
+
+func compareTranscript(path string, in *os.File, claudeID string) (relation, error) {
 	cur, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return relAbsent, nil
@@ -358,31 +364,86 @@ func compareFiles(path string, in *os.File) (relation, error) {
 	if err != nil {
 		return 0, err
 	}
-	if curSt.Size() > inSt.Size() {
+	size, incoming := curSt.Size(), inSt.Size()
+	if size > incoming && claudeID == "" {
 		return relDiverged, nil
 	}
-	a, b := make([]byte, 64<<10), make([]byte, 64<<10)
-	for {
-		n, rerr := io.ReadFull(cur, a)
-		if n > 0 {
-			if _, err := io.ReadFull(in, b[:n]); err != nil {
-				return relDiverged, nil // src shrank under us
-			}
-			if !bytes.Equal(a[:n], b[:n]) {
-				return relDiverged, nil
-			}
-		}
-		if rerr != nil {
-			if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
-				break
-			}
-			return 0, rerr
+	common, err := commonPrefix(cur, in, min(size, incoming))
+	if err != nil {
+		return 0, err
+	}
+	if common < size {
+		// Claude flushes accounting and cached metadata on SIGTERM, after
+		// export. On a return trip only these records may follow the last
+		// shared byte. In particular, never ignore an extra local turn.
+		if claudeID == "" || claudeBeforeExit(cur, size, claudeID) > common {
+			return relDiverged, nil
 		}
 	}
-	if curSt.Size() == inSt.Size() {
+	if common == incoming {
 		return relIdentical, nil
 	}
 	return relPrefix, nil
+}
+
+func claudeBeforeExit(f *os.File, size int64, id string) int64 {
+	// Bound the read even if the last line is an enormous attachment.
+	tail := make([]byte, min(size, 64<<10))
+	start := size - int64(len(tail))
+	if _, err := f.ReadAt(tail, start); err != nil {
+		return size
+	}
+	end := size
+	for len(tail) > 0 && tail[len(tail)-1] == '\n' {
+		i := bytes.LastIndexByte(tail[:len(tail)-1], '\n') + 1
+		if i == 0 {
+			break // no complete preceding record in this tail
+		}
+		var rec struct {
+			Type    string `json:"type"`
+			Session string `json:"sessionId"`
+		}
+		if json.Unmarshal(tail[i:], &rec) != nil || rec.Session != id {
+			break
+		}
+		switch rec.Type {
+		case "cost-state":
+			size = start + int64(i)
+		case "last-prompt", "data-flow-records", "api-request-route", "ai-title",
+			"mode", "permission-mode", "session-owner", "atis-latch":
+			// A resumed session can repeat the session metadata between
+			// two cost-state records. Require both ends of that block.
+			if size == end {
+				return size
+			}
+		default:
+			return size
+		}
+		tail = tail[:i]
+	}
+	return size
+}
+
+func commonPrefix(a, b io.ReaderAt, n int64) (int64, error) {
+	x, y := make([]byte, 64<<10), make([]byte, 64<<10)
+	for offset := int64(0); offset < n; {
+		block := min(int64(len(x)), n-offset)
+		if _, err := a.ReadAt(x[:block], offset); err != nil {
+			return 0, err
+		}
+		if _, err := b.ReadAt(y[:block], offset); err != nil {
+			return 0, err
+		}
+		if !bytes.Equal(x[:block], y[:block]) {
+			for i := range block {
+				if x[i] != y[i] {
+					return offset + i, nil
+				}
+			}
+		}
+		offset += block
+	}
+	return n, nil
 }
 
 // ValidSessionID reports whether id has the form of a Claude Code session id.

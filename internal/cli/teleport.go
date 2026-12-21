@@ -20,10 +20,6 @@ import (
 
 func init() { register(newTeleportCmd) }
 
-// teleportSlow bounds the requests that make a daemon run git over the whole
-// work tree, which takes as long as the repository is large.
-const teleportSlow = 10 * time.Minute
-
 type teleportFlags struct {
 	to, toAddr, addr, dir, session   string
 	keep, closeSource, force, noOpen bool
@@ -56,11 +52,11 @@ its scrollback. Agents resume their conversation.
 
 When the pane works in a git repository, HOST must have a clone of it at the
 same path (relative to the home directory when it is under it; --dir names
-another place) with no uncommitted changes. The clone is put on the same
-branch and commit, and gets the pane's uncommitted changes and untracked
-files. Files that git ignores do not travel, and what was staged arrives
-unstaged. Outside a repository only the directory has to exist; no file is
-copied.
+another place). A clean clone is put on the same branch and commit and gets
+the pane's edits and untracked files, all unstaged. A dirty clone can be
+reused if the branch, commit and work tree already match exactly. Its index
+is left alone. Files that git ignores stay behind. Outside a repository
+only the directory has to exist and no files are copied.
 
 A pane of this machine then becomes a viewer of the new pane, so it stays
 where it is on screen. A pane of another machine is killed and the new one is
@@ -339,18 +335,41 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 		return teleportErr(err, "the machine that has the pane")
 	}
 	var prep wire.TeleportPrepareResult
-	if err := to.Call(wire.MethodTeleportPrepare, wire.TeleportPrepareParams{Inspect: ins, Dir: f.dir}, &prep, teleportSlow); err != nil {
-		return teleportErr(err, toName)
+	var until time.Time
+	for {
+		prep = wire.TeleportPrepareResult{}
+		if err := to.Call(wire.MethodTeleportPrepare, wire.TeleportPrepareParams{Inspect: ins, Dir: f.dir}, &prep, wire.TeleportTimeout); err != nil {
+			return teleportErr(err, toName)
+		}
+		if !prep.CodexOpen {
+			break
+		}
+		if until.IsZero() {
+			say("waiting for Codex on %s to release this conversation (about a minute after disconnect). Close any other copy there", toName)
+			until = time.Now().Add(75 * time.Second)
+		}
+		if time.Now().After(until) {
+			return fmt.Errorf("Codex still has this conversation open on %s. The original pane was left running", toName)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
 	}
 
 	ip.Have = prep.Have
 	var exp wire.TeleportExportResult
-	if err := from.Call(wire.MethodTeleportExport, ip, &exp, teleportSlow); err != nil {
+	if err := from.Call(wire.MethodTeleportExport, ip, &exp, wire.TeleportTimeout); err != nil {
 		return err
 	}
 	// From here on both daemons hold files for this teleport.
 	drop := func(c *rpcclient.Conn) {
 		_ = c.Call(wire.MethodTeleportFinish, wire.TeleportFinishParams{ID: exp.ID}, nil, 0)
+	}
+	if ins.Codex != nil && (exp.Inspect.Codex == nil || ins.Codex.Session != exp.Inspect.Codex.Session || ins.Dir != exp.Inspect.Dir) {
+		drop(from)
+		return errors.New("the Codex pane changed while the target was getting ready. The original pane was left running")
 	}
 	for _, b := range exp.Blobs {
 		if b.Size > 1<<20 {
@@ -365,7 +384,7 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	var win wire.TeleportImportResult
 	err = to.Call(wire.MethodTeleportImport, wire.TeleportImportParams{
 		Export: exp, Dir: f.dir, Session: f.session, Force: f.replaceSession,
-	}, &win, teleportSlow)
+	}, &win, wire.TeleportTimeout)
 	var refused *rpcclient.RemoteError
 	switch {
 	case errors.As(err, &refused):
@@ -388,7 +407,10 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	}
 	if !win.Started {
 		drop(from)
-		return fmt.Errorf("the agent did not start in the new pane %s within 10 s; its conversation is on %s, where '%s' continues it. The pane was left running", newTarget, toName, win.Resume)
+		if win.StartError != "" {
+			return fmt.Errorf("%s in %s on %s. The original pane was left running", win.StartError, newTarget, toName)
+		}
+		return fmt.Errorf("could not confirm the agent started in %s on %s within 10 s. Check that pane for prompts or errors. To resume there, run %s. The original pane was left running", newTarget, toName, win.Resume)
 	}
 
 	fin := wire.TeleportFinishParams{ID: exp.ID, IgnorePID: ip.IgnorePID, Force: f.force}

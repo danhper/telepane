@@ -312,9 +312,10 @@ What each call guarantees:
 - **`teleport-prepare`** checks that the target can take the pane, and changes
   nothing. `dir` is the directory named by the user; without it the target uses
   the inspect result's `dir` with the source's `home` replaced by its own, and
-  the path unchanged when it is not under that home. The directory must exist.
-  For a git pane it must be in a work tree, at the same `subdir`, with no
-  uncommitted changes (untracked files count, ignored ones do not). For an
+  the path unchanged when it is not under that home. The directory must exist
+  unless a Git snapshot provides the missing `subdir` inside an existing
+  work tree. A dirty target must match the source branch and commit. Import
+  will also require an exact match of the work tree contents. For an
   agent the session id must be well formed and, when the source used a
   `CLAUDE_CONFIG_DIR`, the same path mapped to the target's home must exist.
   When the source used the default directory, the target uses the
@@ -322,9 +323,12 @@ What each call guarantees:
   `~/.claude` otherwise. The
   result gives the directory the new pane will start in and, for a git pane,
   `have`: the commits at HEAD, `refs/heads/*` and `refs/remotes/*` of the
-  target's repository, at most `wire.MaxTeleportHave` (4096).
+  target's repository, at most `wire.MaxTeleportHave` (4096). When the
+  target returns `codex_open` (key 3), the client waits for the writer to
+  release its lock and retries preparation for up to 75 seconds.
 - **`teleport-export`** snapshots the pane into files in the source daemon's
-  staging directory and lists them in `blobs` (`name`, `size`). It changes
+  staging directory and lists them in `blobs` (`name`, `size`, and optional
+  `rel_path` at key 3 for a Codex parent). It changes
   nothing the pane can see: not its index, work tree, HEAD, branches or
   scrollback. It repeats what `teleport-inspect` does, so `inspect` in its
   result is what the files were made from, and the client must use that one. The
@@ -352,7 +356,9 @@ What each call guarantees:
   1. The checks of `teleport-prepare` are made again, since time has passed,
      and every blob listed in `export.blobs` must be on disk with its size.
      When `session` is set, that tmux session must exist. Anything wrong ends
-     the call here, with nothing changed.
+     the call here. A dirty target compares the snapshot tree with a private
+     index before installing transcripts. On a match it skips step 3 and
+     preserves the original staging area.
   2. For an agent, the transcript is installed. It goes first because it is
      checked against what the target has, and a copy that stays behind when a
      later step fails does no harm.
@@ -361,28 +367,31 @@ What each call guarantees:
      started in it, and its `pane` is the result.
   5. The blobs are removed, except the scrollback when the new pane's first
      process still has to read it.
-  6. For an agent, the daemon waits up to 10 s for a `claude` process on the
-     new pane's terminal. `started` says whether one appeared; it is always
-     true for a shell. Typing the command into a new shell can fail without
-     anyone seeing it (startup files that read the terminal, an agent that is
-     not installed). When `started` is false the conversation is on the target
-     all the same, and `resume` is the command that continues it:
-     `claude --resume <id>`, or `claude` when the session had no transcript.
-     It is empty for a shell.
+  6. For an agent, the daemon waits up to 10 s for a stable foreground
+     process and, when resuming, evidence that the requested session opened.
+     `started` reports success and is always true for a shell. On failure
+     the client keeps the original pane open. `resume` gives the command
+     to run in the new pane. `start_error` (optional key 7) can report a
+     specific problem such as a signed-out Claude Code session.
 
   `force` allows a transcript that differs from the source's to be replaced
   (the flag of the command is `--replace-session`; it does not mean what
   `--force` means for `teleport-inspect`). The replaced file is kept next to
   it as `<id>.jsonl.<UTC timestamp>.bak`, which Claude Code does not list, and
   `backup` is its path. Without `force` a different transcript refuses the
-  import.
+  import. Active writers block installation even with `force`. An exact
+  prefix can advance without replacement permission. Claude's trailing
+  shutdown accounting is ignored for this comparison. For agy the daemon
+  compares SQLite steps. For a paginated Codex fork the target validates
+  the parent chain and installs the required prefixes oldest first. A
+  different parent always blocks import, even with `force`.
 
   **Work tree.** `gitsync.ApplyTo` runs in two phases. The first refuses with
   nothing changed on the target except objects the bundle added to the
   repository:
-  - The work tree is clean, and is not a sparse checkout (`core.sparseCheckout`
-    or skip-worktree entries): `read-tree` would skip the paths outside the
-    sparse set without a word.
+  - A checkout requires a clean work tree. Teleport rejects sparse checkout
+    (`core.sparseCheckout` or skip-worktree entries) because `read-tree`
+    silently skips paths outside the sparse set.
   - A detached HEAD on the target must be held by a branch, a remote branch or
     a tag, unless it already is the pane's commit, because checking out
     another commit would leave it unreferenced.
@@ -433,21 +442,24 @@ What each call guarantees:
   respawns `pane` the source checks that the pane still runs what was
   exported. `meta.json` must name this pane (else the export expired or was
   finished), and a fresh inspect of the pane, with `ignore_pid` and without
-  `force`, must succeed and give the same kind and process id and the same
-  transcript stamp (`program.TranscriptStamp`: size and modification time of
-  the conversation file). The fresh inspect also fails when the agent has
+  `force`, must succeed and give the same kind, process ID, directory,
+  session ID and transcript stamp (file size and modification time).
+  For agy a change to the database or WAL stamp triggers a comparison of
+  the live steps with the exported snapshot. An identical sequence allows
+  finish after a checkpoint. The fresh inspect also fails when the agent has
   become busy or the pane has new other programs. When any of this differs the
   call fails, the pane keeps running next to its copy, and nothing is removed.
   `force` skips the check, but `meta.json` must still name the pane. The check
   is made only when `pane` is set.
 
-**Blobs.** `name` is one of four:
+**Blobs**
 
 | `name` | Constant | Content |
 |---|---|---|
 | `bundle` | `wire.TeleportBundle` | A git bundle with the snapshot of the work tree. Absent when the target already has the snapshot. |
 | `history` | `wire.TeleportHistory` | The scrollback of a shell, ready to be written to a terminal. Absent for an agent, when the user asked for none (`no_history`) and when there is none. |
 | `transcript` | `wire.TeleportTranscript` | The agent's conversation file (Claude Code JSONL, Codex rollout JSONL, or Antigravity SQLite DB backup), snapshotted when the export is made so that all chunks are of one instant. Absent when the session has no conversation file yet. |
+| `codex-base-<uuid>` | `wire.TeleportCodexBase` + UUID | Parent rollout bytes through the fork point. Each `history_base` supplies the parent UUID and exclusive byte offset. |
 | `annotation` | `wire.TeleportAnnotation` | Optional metadata file alongside an agent conversation (such as Antigravity's `annotations/<id>.pbtxt`). |
 
 Any other name is an error. The scrollback is cut to its newest 16 MiB.
@@ -464,8 +476,10 @@ offsets 0, n, 2n, ... and passes each chunk to `teleport-write` at the same
 offset, until `eof`, and fails the teleport when the bytes it moved are not
 the blob's `size`. Each call has the usual 30 s limit; `teleport-prepare`,
 `teleport-export` and `teleport-import`, which run git over the work tree, get
-10 minutes. The daemon runs one teleport request at a time, so a long
-`export` holds up the reads of another one.
+10 minutes. After a successful inspect, prepare, export, read or write,
+the receiving daemon adds those 10 minutes to its normal idle allowance
+while the client waits for the other daemon. Partial image uploads keep
+the ordinary idle limit.
 
 **Ids.** An `id` is 32 lowercase hex digits and names a directory under the
 daemon's runtime directory; anything else is rejected, so an id cannot name
@@ -495,9 +509,9 @@ A target that knows the methods but not the `kind` of the export refuses
 
 **Staging directory and expiry.** Files of a teleport are kept in
 `<runtime>/teleport/<id>/`, mode 0700, files 0600. On the source the directory
-also holds `meta.json`, with the `pane` that was exported, its `kind`, the
-`pid` of the process that owns its foreground and, for an agent, the
-transcript `stamp`; `teleport-finish` compares these with the pane. A teleport
+also holds `meta.json` with the exported `pane`, `kind`, `dir`, foreground
+`pid` and, for an agent, its `session` and transcript `stamp`.
+`teleport-finish` compares these with the pane. A teleport
 that is never finished is removed after one hour, counted from the last change
 of its directory (each chunk written counts). The check runs when the next
 teleport starts on that daemon (`teleport-export`, or a `teleport-write` at

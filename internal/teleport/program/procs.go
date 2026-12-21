@@ -23,6 +23,15 @@ type Proc struct {
 	Args string
 }
 
+// Argv preserves argument boundaries (notably in codex resume -C DIR ID).
+// ps flattens the arguments into a single string on both Linux and macOS.
+func (p Proc) Argv() []string {
+	if args := processArgs(p.PID); len(args) != 0 {
+		return args
+	}
+	return strings.Fields(p.Args)
+}
+
 var ttyRe = regexp.MustCompile(`^/dev/[A-Za-z0-9/]+$`)
 
 // List returns the processes whose controlling terminal is tty (as tmux's
@@ -241,6 +250,17 @@ func Detect(procs []Proc, panePID, ignorePID int) (*Program, error) {
 		return nil, &UnsupportedError{Name: name}
 	}
 	prog := &Program{Kind: kind, PID: owner.PID, Name: name}
+	// The npm shim can own the foreground group while its native child
+	// holds the session files. Only follow a direct child of the same
+	// agent and group, never a tool started by the agent.
+	if launcher := firstName(owner.Args); kind.IsAgent() && (launcher == "node" || launcher == "bun") {
+		for _, child := range procs {
+			if child.PPID == owner.PID && child.PGID == owner.PGID && firstName(child.Args) == name {
+				prog.PID = child.PID
+				break
+			}
+		}
+	}
 	if root, in := byPID[panePID]; in {
 		rk, _ := classify(root.Args)
 		prog.RootShell = rk == KindShell

@@ -2,7 +2,11 @@
 // framed on a connection. See docs/protocol.md.
 package wire
 
-import "github.com/fxamacker/cbor/v2"
+import (
+	"time"
+
+	"github.com/fxamacker/cbor/v2"
+)
 
 // ProtoVersion is the protocol version this build speaks.
 const ProtoVersion = 1
@@ -306,10 +310,15 @@ const (
 	// TeleportAnnotation is an optional metadata file alongside the agent's
 	// conversation (such as Antigravity's annotations/<id>.pbtxt).
 	TeleportAnnotation = "annotation"
+	// TeleportCodexBase followed by a UUID names a parent rollout prefix
+	// referenced by a paginated Codex fork.
+	TeleportCodexBase = "codex-base-"
 )
 
 // Limits of the teleport methods.
 const (
+	// TeleportTimeout bounds a request that can process a whole work tree.
+	TeleportTimeout = 10 * time.Minute
 	// TeleportChunk is the most blob bytes one request or response carries.
 	// It is small because a daemon gives every write 10 s: a chunk has to
 	// get through a slow link in that time, and a bundle does not compress.
@@ -602,6 +611,8 @@ type TeleportInspectResult struct {
 type TeleportBlob struct {
 	Name string `cbor:"1,keyasint"`
 	Size int64  `cbor:"2,keyasint"`
+	// RelPath is the original path under sessions/ for a Codex parent.
+	RelPath string `cbor:"3,keyasint,omitempty"`
 }
 
 // TeleportExportResult is the result of MethodTeleportExport: what
@@ -630,6 +641,8 @@ type TeleportPrepareResult struct {
 	Dir string `cbor:"1,keyasint"`
 	// Have lists commits of the target's repository, at most MaxTeleportHave.
 	Have []string `cbor:"2,keyasint,omitempty"`
+	// CodexOpen asks the client to retry preparation after a writer exits.
+	CodexOpen bool `cbor:"3,keyasint,omitempty"`
 }
 
 // TeleportReadParams are the parameters of MethodTeleportRead.
@@ -705,4 +718,6 @@ type TeleportImportResult struct {
 	Resume string `cbor:"5,keyasint,omitempty"`
 	// Backup is where the target kept a conversation that Force replaced.
 	Backup string `cbor:"6,keyasint,omitempty"`
+	// StartError describes a detected problem in the new pane, if any.
+	StartError string `cbor:"7,keyasint,omitempty"`
 }

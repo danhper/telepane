@@ -166,16 +166,18 @@ move processes: only what is needed to start the program again travels.
   --resume <id>`; Codex copies the rollout `.jsonl` and runs `codex resume -C
   <dir> <id>`; Antigravity snapshots `conversations/<id>.db` (and its optional
   annotation) and runs `agy --resume <id>`. The agent has to be installed and
-  logged in on the target.
+  logged in on the target. A Codex fork also brings the portions of its
+  parent threads that it needs. Later turns in those threads stay behind.
 - In a git repository the target must have a clone at the same path, relative
-  to the home directory (or at `--dir`), with no uncommitted changes and no
-  sparse checkout. It is put on the same branch and commit and receives the
+  to the home directory (or at `--dir`), without sparse checkout. A clean
+  clone is put on the same branch and commit and receives the
   uncommitted changes and the untracked files. The clone must share history
   with the pane's, its branch of that name must not have commits the pane
   lacks, and a detached HEAD there must be held by a branch or a tag. `git`
   has to be installed on the machine that has the pane and, for a repository,
   on the target. Outside a repository only the directory has to exist, and no
-  file is copied.
+  file is copied. A subdirectory can be missing if the incoming Git snapshot
+  supplies it.
 - Before it changes the clone, the target checks that no ignored or untracked
   file is in the way of the files it will write, because git would overwrite
   such a file without asking. After the change it checks that the work tree
@@ -187,16 +189,21 @@ move processes: only what is needed to start the program again travels.
 - Not moved: files that git ignores, what was staged (it arrives unstaged),
   the contents of submodules, LFS objects that were never pushed, background
   jobs, shell variables and the shell's command history, and anything outside
-  a git repository. Of an agent only the conversation file moves (not side
-  directories such as Claude Code's session folders or Antigravity's `brain/`
-  artifacts), and the agent is started without the options it had (a model, a
-  permission mode).
+  a git repository. Agent side directories such as Claude Code's session
+  folders and Antigravity's `brain/` artifacts stay behind. Agents start with
+  the target's defaults for options such as model and permission mode.
 - A pane of this machine becomes a viewer of the new pane, so it stays where it
   is on screen. A pane of another machine is killed and the new one is opened
   here. `--close` kills the old pane in both cases; `--keep` leaves it running.
   With `--keep` the same session runs on two machines and the two diverge.
-- The old pane keeps its uncommitted changes, which are now stale. To move the
-  pane back, clean that copy first (the target must be clean).
+- The source checkout keeps its edits. A return trip can reuse a dirty
+  checkout when its branch, commit and non-ignored work tree match the
+  incoming snapshot exactly. Teleport leaves its staging area intact. If
+  either copy has different edits, commit or stash the target's work first.
+- When several Codex threads share a directory, give them distinct names
+  so their terminal titles identify them. If Codex still holds the thread
+  after a recent move, teleport waits up to 75 seconds for it to close.
+  It never stops the shared Codex server.
 - A pane is refused while its agent is working, so that the turn in progress is
   not lost, and while other programs run in it: background or suspended jobs,
   which would die with it. `--force` moves it anyway and loses them. The
@@ -204,16 +211,18 @@ move processes: only what is needed to start the program again travels.
   helper processes.
 - If the target already has a conversation with the same id that differs from
   the pane's, the command refuses. `--replace-session` replaces it, and the
-  old file stays next to it as `<id>.jsonl.<timestamp>.bak`; the command says
-  where.
+  old file stays next to it with a timestamp and `.bak` suffix. The command
+  prints the backup path. Close any active copy on the target first.
+  `--replace-session` never replaces a conflicting parent of a Codex fork.
 - The pane is checked again before the old one is closed or turned into a
   viewer. If it changed while it was being moved (another program started,
   the agent went on), it is left running next to its copy and the command says
   so. `--force` skips this check.
-- When the agent does not start in the new pane within 10 seconds, the old pane
-  is left running. The command exits non-zero and prints the command that
-  continues the conversation on the target (such as `claude --resume <id>`,
-  `codex resume -C <dir> <id>`, or `agy --resume <id>`).
+- Teleport waits up to 10 seconds for the foreground agent to open the
+  requested conversation. If it cannot confirm the resume, or Claude Code
+  shows its signed-out status, the original stays open. Check the new pane
+  for a trust or login prompt. The command exits non-zero and prints the
+  pane and instructions for continuing there.
 - When the target refuses, nothing was moved and the pane runs where it was.
   When the connection to the target is lost during the last step, the target
   may or may not have recreated the pane: the command says so, so look there

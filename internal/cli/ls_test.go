@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,7 +121,13 @@ func TestLsJSON(t *testing.T) {
 
 func TestLsNoTmuxServerAndUnknownHost(t *testing.T) {
 	srv, _ := setup(t)
-	_, _ = srv.TryRun("kill-server")
+	srv.Run("kill-server")
+	// kill-server can return while the server still accepts connections.
+	// Wait until ls can observe the missing server.
+	srv.Eventually("test server to stop", func() bool {
+		_, err := fleet.ListPanes(t.Context(), srv.Target, nil)
+		return errors.Is(err, fleet.ErrNoServer)
+	})
 	out := runCLI(t, "ls")
 	if !strings.Contains(out, "duvel:%12") {
 		t.Errorf("output:\n%s", out)

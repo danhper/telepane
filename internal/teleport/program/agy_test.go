@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 const testAgyUUID = "4f605d0c-b451-4a46-9a3d-15b97d264d2d"
@@ -184,7 +186,7 @@ func appendProtoBytes(dst []byte, fieldNum uint64, val []byte) []byte {
 }
 
 func appendProtoVarint(dst []byte, fieldNum, val uint64) []byte {
-	dst = binary.AppendUvarint(dst, (fieldNum<<3)|0)
+	dst = binary.AppendUvarint(dst, fieldNum<<3)
 	return binary.AppendUvarint(dst, val)
 }
 
@@ -306,5 +308,86 @@ func TestParseLsofNames(t *testing.T) {
 	got := parseLsofNames(raw)
 	if len(got) != 1 || !strings.HasSuffix(got[0], testAgyUUID+".lock") {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestSameAgyConversation(t *testing.T) {
+	requireSQLiteTool(t)
+	ctx := t.Context()
+	live := filepath.Join(t.TempDir(), "live.db")
+	backup := filepath.Join(t.TempDir(), "snapshot")
+	makeAgyDB(t, live, true, "first", "second")
+	if err := ExportAgyDB(ctx, live, backup); err != nil {
+		t.Fatal(err)
+	}
+	for name, sql := range map[string]string{
+		"extra":      "INSERT INTO steps VALUES(2, 15, 'third');",
+		"deleted":    "DELETE FROM steps WHERE idx=1;",
+		"edited":     "UPDATE steps SET step_payload='change' WHERE idx=1;",
+		"type":       "UPDATE steps SET step_type=42 WHERE idx=0;",
+		"unreadable": "DROP TABLE steps;",
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := filepath.Join(t.TempDir(), "copy.db")
+			makeAgyDB(t, db, true, "first", "second")
+			runSQL(t, db, "PRAGMA user_version=2; PRAGMA wal_checkpoint(TRUNCATE);")
+			if !SameAgyConversation(ctx, db, backup) {
+				t.Fatal("changed SQLite bookkeeping marked as a new turn")
+			}
+			runSQL(t, db, sql)
+			if SameAgyConversation(ctx, db, backup) || SameAgyConversation(ctx, backup, db) {
+				t.Fatal("changed or unreadable steps matched")
+			}
+		})
+	}
+	if SameAgyConversation(ctx, live, "") || SameAgyConversation(ctx, "", backup) {
+		t.Fatal("missing DB matched")
+	}
+}
+
+func TestInstallAgyAlreadyOpen(t *testing.T) {
+	requireSQLiteTool(t)
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "presence", testAgyUUID+".lock")
+	write(t, lockPath, "")
+	lock, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(dir, "conversations", testAgyUUID+".db")
+	in := filepath.Join(dir, "incoming")
+	makeAgyDB(t, db, true, "first")
+	makeAgyDB(t, in, false, "first", "second")
+	install := func() error {
+		_, _, err := InstallAgyConversation(t.Context(), dir, testAgyUUID, in, "", nil, true)
+		return err
+	}
+	if err := install(); err == nil || !strings.Contains(err.Error(), "already open") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if SameAgyConversation(t.Context(), db, in) {
+		t.Fatal("replaced an active conversation")
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := install(); err != nil {
+		t.Fatalf("stale lock file should not block a retry: %v", err)
+	}
+}
+
+func TestAgyURIAndMalformedMetadata(t *testing.T) {
+	for _, p := range []string{"/path with spaces", "/a%20b", "/café/#1"} {
+		if got := fileURIToPath(pathToFileURI(p)); got != p {
+			t.Errorf("URI round trip %q: got %q", p, got)
+		}
+	}
+	truncated := binary.AppendUvarint([]byte{0x0a}, ^uint64(0))
+	if _, _, err := rewriteAgyTrajectoryMetadata(truncated, nil); err == nil {
+		t.Fatal("accepted an overflowing protobuf field length")
 	}
 }

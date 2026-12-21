@@ -3,6 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -502,6 +503,64 @@ func TestTeleportShellGit(t *testing.T) {
 	w.viewing(pane, got)
 }
 
+func TestTeleportNewDirectory(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	// A directory with only ignored files won't be created by checkout.
+	missing := filepath.Join(w.srcRepo, "empty")
+	pane := w.src.markerPane(missing)
+	w.refused(w.teleport(pane), "does not contain directory")
+	w.untouched()
+	w.src.mustHavePane(pane)
+
+	// The same directory can now be supplied by the snapshot.
+	writeFile(t, filepath.Join(missing, "new.txt"), "incoming\n")
+	got := w.ok(w.teleport(pane))
+	w.landed(got, filepath.Join(w.dstRepo, "empty"))
+	if got := readFile(t, filepath.Join(w.dstRepo, "empty", "new.txt")); got != "incoming\n" {
+		t.Fatalf("new file = %q", got)
+	}
+	w.noRefs()
+}
+
+func TestTeleportDirtyRoundTrip(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	gitOut(t, w.srcRepo, "add", "a.txt")
+	staged := gitOut(t, w.srcRepo, "write-tree")
+	before := repoState(t, w.srcRepo)
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startCodex(pane)
+	away := w.ok(w.teleport(pane))
+	w.dst.waitText(away, "fakecodex resumed "+sessionUUID)
+
+	// The original checkout still has the same files, with some staged.
+	// A further edit must refuse even though the branch and HEAD match.
+	w.src, w.dst = w.dst, w.src
+	w.srcRepo, w.dstRepo = w.dstRepo, w.srcRepo
+	writeFile(t, filepath.Join(w.dstRepo, "a.txt"), "independent change\n")
+	w.srcBefore, w.dstBefore = repoState(t, w.srcRepo), repoState(t, w.dstRepo)
+	w.dstPanesBefore = len(w.dst.panes())
+	w.refused(w.teleport(away), "uncommitted")
+	w.untouched()
+	w.src.mustHavePane(away)
+	if got := readFile(t, filepath.Join(w.dstRepo, "a.txt")); got != "independent change\n" {
+		t.Fatalf("target edit overwritten: %q", got)
+	}
+
+	writeFile(t, filepath.Join(w.dstRepo, "a.txt"), "a, changed\n")
+	back := w.ok(w.teleport(away))
+	w.dst.waitText(back, "fakecodex resumed "+sessionUUID+" lines=3 cd="+w.dstRepo)
+	if got := repoState(t, w.dstRepo); got != before || gitOut(t, w.dstRepo, "write-tree") != staged {
+		t.Fatalf("the original checkout or index changed: before %+v, after %+v", before, got)
+	}
+	w.noRefs()
+	w.src.stagingEmpty()
+	w.dst.stagingEmpty()
+}
+
 func TestTeleportTypedInThePane(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
@@ -736,6 +795,39 @@ func TestTeleportClaudeAsPaneCommand(t *testing.T) {
 	}
 	w.dst.srv.Run("send-keys", "-t", got, "C-d")
 	w.dst.srv.Eventually("the pane to close with the agent", func() bool { return !w.dst.hasPane(got) })
+}
+
+func TestTeleportClaudeAlreadyOpen(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startClaude(pane, "")
+	other := w.dst.shellPane(w.dstRepo)
+	w.dst.startClaude(other, "")
+	w.dstPanesBefore = len(w.dst.panes())
+	w.refused(w.teleport("--replace-session", pane), "already open")
+	w.untouched()
+	w.src.mustHavePane(pane)
+	w.dst.mustHavePane(other)
+}
+
+func TestTeleportClaudeSignedOut(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	profile := filepath.Join(w.dst.home, ".profile")
+	writeFile(t, profile, readFile(t, profile)+"export FAKECLAUDE_SIGNED_OUT=1\n")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startClaude(pane, "")
+	r := w.teleport(pane)
+	w.refused(r, "signed out", "/login", "original pane")
+	w.dst.waitText(r.stdout, "fakeclaude resumed "+sessionUUID)
+	w.src.mustHavePane(pane)
+	if got := w.src.srv.Display(pane, "#{pane_current_command}"); got != "claude" {
+		t.Fatalf("source runs %q", got)
+	}
+	w.moved()
 }
 
 func TestTeleportClaudeBusy(t *testing.T) {
@@ -993,6 +1085,24 @@ func TestTeleportFinishPaneChangedToProgram(t *testing.T) {
 	m.stagingEmpty()
 }
 
+func TestTeleportFinishDirectoryChanged(t *testing.T) {
+	t.Parallel()
+	m := newMachine(t)
+	pane := m.shellPaneReady(filepath.Join(m.home, "work"))
+	c := m.rpcConn()
+	exp := m.export(c, pane)
+	m.typeLine(pane, "cd ..")
+	m.srv.Eventually("shell to change directories", func() bool {
+		return m.srv.Display(pane, "#{pane_current_path}") == m.home
+	})
+	wantErr(t, finish(c, exp.ID, pane, false), "directory changed")
+	m.answers(pane, "STILLHERE")
+	if err := finish(c, exp.ID, "", false); err != nil {
+		t.Fatal(err)
+	}
+	m.stagingEmpty()
+}
+
 func TestTeleportFinishConversationWentOn(t *testing.T) {
 	t.Parallel()
 	m := newMachine(t)
@@ -1024,6 +1134,52 @@ func TestTeleportFinishConversationWentOn(t *testing.T) {
 	}
 	m.srv.Eventually("the pane to be killed", func() bool { return !m.hasPane(pane) })
 	m.stagingEmpty()
+}
+
+func TestTeleportFinishAgy(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		if _, err := exec.LookPath("python3"); err != nil {
+			t.Skip("neither sqlite3 nor python3 installed")
+		}
+	}
+	for _, tc := range []struct{ name, sql string }{
+		{"timestamp only", ""},
+		{"step changed", "UPDATE steps SET step_payload = 'other' WHERE idx = 1;"},
+		{"another step", "INSERT INTO steps VALUES (2, 15, 'another');"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := newMachine(t)
+			pane := m.shellPane(filepath.Join(m.home, "work"))
+			m.startAgy(pane)
+			c := m.rpcConn()
+			exp := m.export(c, pane)
+			db := filepath.Join(m.home, ".gemini", "antigravity-cli", "conversations", sessionUUID+".db")
+			if tc.sql != "" {
+				runTeleportSQL(t, db, tc.sql)
+			}
+			// The checkpoint that follows a snapshot can touch the DB
+			// without changing any step. Force a distinct stamp either way.
+			then := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(db, then, then); err != nil {
+				t.Fatal(err)
+			}
+			err := finish(c, exp.ID, pane, false)
+			if tc.sql == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.srv.Eventually("the pane to be gone", func() bool { return !m.hasPane(pane) })
+			} else {
+				wantErr(t, err, "conversation")
+				m.mustHavePane(pane)
+				if err := finish(c, exp.ID, "", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.stagingEmpty()
+		})
+	}
 }
 
 func TestTeleportFinishWrongPaneOrId(t *testing.T) {
@@ -1077,6 +1233,24 @@ func TestTeleportExportDropsRef(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.untouched()
+}
+
+func TestTeleportAgentStartsWrongSession(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	const wrong = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	profile := filepath.Join(w.dst.home, ".profile")
+	writeFile(t, profile, readFile(t, profile)+"claude() { command claude --session-id "+wrong+"; }\n")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startClaude(pane, "")
+	r := w.teleport(pane)
+	w.refused(r, "original pane", "claude --resume "+sessionUUID)
+	w.dst.waitText(r.stdout, "fakeclaude started "+wrong)
+	if cmd := w.src.srv.Display(pane, "#{pane_current_command}"); cmd != "claude" {
+		t.Fatalf("the source runs %q after a failed resume", cmd)
+	}
+	w.moved()
 }
 
 func TestTeleportAgentDoesNotStart(t *testing.T) {
@@ -1380,6 +1554,45 @@ func TestTeleportCodexFromPrompt(t *testing.T) {
 	w.dst.answers(got, "AFTER")
 }
 
+func TestTeleportCodexNestedFork(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.setupGit("proj")
+	pane := w.src.shellPane(w.srcRepo)
+	w.src.startCodex(pane)
+
+	const root = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	const parent = "cccccccc-dddd-4eee-8fff-000000000000"
+	path := func(m *machine, id string) string {
+		return filepath.Join(m.home, ".codex", "sessions", "2026", "12", "19", "rollout-2026-12-19T00-00-00-"+id+".jsonl")
+	}
+	fork := func(id, base, content string) string {
+		return fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q,"history_base":{"thread_id":%q,"end_byte_offset":%d}}}`+"\n", id, w.srcRepo, base, len(content))
+	}
+	base := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q}}`+"\n", root)
+	middle := fork(parent, root, base) + "{\"turn\":1}\n"
+	writeFile(t, path(w.src, root), base+"{\"later\":true}\n")
+	writeFile(t, path(w.src, parent), middle+"{\"later\":true}\n")
+	writeFile(t, path(w.src, sessionUUID), fork(sessionUUID, parent, middle))
+	// A longer local root must survive unchanged. A shorter parent may
+	// advance only if its prefix agrees, even with --replace-session.
+	localRoot := base + "{\"local\":true}\n"
+	writeFile(t, path(w.dst, root), localRoot)
+	writeFile(t, path(w.dst, parent), "{\"unrelated\":true}\n")
+	w.refused(w.teleport("--replace-session", pane), "Codex parent")
+	w.untouched()
+	if got := readFile(t, path(w.dst, parent)); got != "{\"unrelated\":true}\n" {
+		t.Fatalf("overwrote a different parent: %s", got)
+	}
+	writeFile(t, path(w.dst, parent), fork(parent, root, base))
+	got := w.ok(w.teleport(pane))
+	w.dst.waitText(got, "fakecodex resumed "+sessionUUID+" lines=1")
+	if readFile(t, path(w.dst, root)) != localRoot || readFile(t, path(w.dst, parent)) != middle {
+		t.Fatal("fork history included a later turn or overwrote a local continuation")
+	}
+	w.moved()
+}
+
 func TestTeleportCodexCustomConfigDir(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
@@ -1471,6 +1684,20 @@ func TestTeleportAgyBusy(t *testing.T) {
 	w.moved()
 }
 
+func runTeleportSQL(t *testing.T, db, sql string) {
+	t.Helper()
+	var cmd *exec.Cmd
+	if bin, err := exec.LookPath("sqlite3"); err == nil {
+		cmd = exec.Command(bin, db)
+		cmd.Stdin = strings.NewReader(sql)
+	} else {
+		cmd = exec.Command("python3", "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()", db, sql)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("executing %s: %v\n%s", sql, err, out)
+	}
+}
+
 func TestTeleportAgyDivergedRefusedThenReplaced(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("sqlite3"); err != nil {
@@ -1487,18 +1714,7 @@ func TestTeleportAgyDivergedRefusedThenReplaced(t *testing.T) {
 	dstDB := filepath.Join(w.dst.home, ".gemini", "antigravity-cli", "conversations", sessionUUID+".db")
 	w.mkdir(filepath.Dir(dstDB))
 	sql := "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, step_payload BLOB); INSERT INTO steps VALUES (0, 15, 'other');"
-	if bin, err := exec.LookPath("sqlite3"); err == nil {
-		cmd := exec.Command(bin, dstDB)
-		cmd.Stdin = strings.NewReader(sql)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("sqlite3: %v\n%s", err, out)
-		}
-	} else {
-		cmd := exec.Command("python3", "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()", dstDB, sql)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("python3: %v\n%s", err, out)
-		}
-	}
+	runTeleportSQL(t, dstDB, sql)
 
 	r := w.teleport(pane)
 	w.refused(r, "--replace-session")

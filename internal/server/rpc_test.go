@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/danhper/telepane/internal/tmuxtest"
 	"github.com/danhper/telepane/internal/wire"
@@ -63,6 +64,22 @@ func (r *rpcClient) newWindow(p wire.NewWindowParams) (*wire.NewWindowResult, *w
 		r.t.Fatal(err)
 	}
 	return &res, resp
+}
+
+func TestRPCTeleportWaitsForPeer(t *testing.T) {
+	setTiming(t, &rpcIdleTimeout, 80*time.Millisecond)
+	srv := tmuxtest.Start(t)
+	r := start(t, Options{Target: srv.Target, NoAuth: true})
+	c := newRPC(t, r)
+	params := wire.TeleportPrepareParams{Inspect: wire.TeleportInspectResult{Dir: t.TempDir()}}
+	if resp := c.call(wire.MethodTeleportPrepare, params); !resp.OK {
+		t.Fatal(resp.Error)
+	}
+	// The client is waiting on the other daemon's export.
+	time.Sleep(2 * rpcIdleTimeout)
+	if resp := c.call(wire.MethodTeleportPrepare, params); !resp.OK {
+		t.Fatal(resp.Error)
+	}
 }
 
 func TestRPCNewWindowInExistingSession(t *testing.T) {

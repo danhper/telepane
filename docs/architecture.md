@@ -651,6 +651,14 @@ the transcript are not rewritten when the directory differs: resuming it from a
 different directory continued the conversation (checked with Claude Code
 2.1.345, `claude -p --resume <id>` in the new directory).
 
+A live Claude process with this session ID blocks installation even with
+`--replace-session`. On shutdown Claude can append a `cost-state` record
+after the export. Resumed sessions can repeat cached metadata between two
+such records. When the byte comparison fails, telepane checks the last
+64 KiB for this specific suffix. Every record in it must be complete and
+name the same session. An extra user or assistant message, an unknown record
+or any earlier difference still counts as divergence.
+
 The configuration directory on the target is the source's mapped to the
 target's home when the source had `CLAUDE_CONFIG_DIR` set (and it must exist).
 When the source used the default, it is the target daemon's own
@@ -660,18 +668,45 @@ the default one, the new pane is started with the variable set.
 
 ### Codex sessions
 
-Codex stores each session as a rollout file under `<codex_home>/sessions/YYYY/MM/DD/rollout-<timestamp>-<id>.jsonl`, where `<codex_home>` is `CODEX_HOME` (same env/fallback rules as `CLAUDE_CONFIG_DIR`), else `~/.codex`.
+Codex stores each rollout under `$CODEX_HOME/sessions/YYYY/MM/DD/`, usually
+in `~/.codex`. A foreground npm launcher can have a native child that
+owns the session files. Telepane follows that child and reads the original
+argument vector so a directory containing spaces stays one argument.
 
-- `program.FindCodexSession` resolves the session id from `codex resume`/`fork` CLI arguments first, then open file descriptors of the `codex` process (Linux `/proc/<pid>/fd`, macOS `lsof`), and finally open non-subagent rollouts held by Codex's shared `app-server-daemon` (`daemon.pid`) whose `session_meta.cwd` matches the pane's directory (refusing if several active sessions share that directory).
-- Busy state is read from the rollout's last `event_msg` (`task_started` vs `task_complete`/`turn_aborted`).
-- On the target, `InstallCodexSession` places the rollout at an existing path for `<id>` or at the source's relative path under `sessions/`, applying the same identical/prefix/diverged + `.bak` rules as Claude Code, and starts `codex resume -C <target_dir> <id>` so Codex uses the target directory without an interactive directory-mismatch prompt.
+`FindCodexSession` first looks for an open rollout or writer lock in the
+process. For shared sessions it reads the app server PID from the numeric
+or JSON `app-server-daemon/daemon.pid` file. The daemon can hold several
+rollouts in one directory. A unique match between the pane title and the
+latest thread name in `session_index.jsonl` helps distinguish them, even
+after `/new` changes the thread underneath a running `codex resume`.
+An explicit resume ID, the parent of a fork, and the working directory
+provide further evidence. A fork argument identifies the parent and cannot
+select the parent as the thread to move. Telepane refuses ambiguous cases.
+A standalone `--no-daemon` process never borrows a shared writer.
+
+The latest `turn_context.cwd` can supersede the original `session_meta.cwd`
+after a move. An explicit `-C` takes precedence. The latest turn boundary
+(`task_started`, `task_complete` or `turn_aborted`) determines busy state.
+
+A paginated fork can store only new turns in its rollout. Its `history_base`
+names a parent thread and an exclusive byte offset. Telepane follows those
+references, sends just the required prefixes and validates each link on
+both machines. A longer local parent with the same prefix is already
+sufficient. A conflicting parent always blocks the import.
+
+The target installs the rollout at its existing location or the original
+relative path and runs `codex resume -C <target_dir> <id>`. The app server
+can hold the writer lock for a minute after the TUI disconnects. The
+client retries preparation for up to 75 seconds before exporting. Import
+checks the lock again before replacing a file.
 
 ### Antigravity (`agy`) sessions
 
 Antigravity CLI stores each conversation as a WAL-mode SQLite database at `~/.gemini/antigravity-cli/conversations/<id>.db`, an optional title file at `annotations/<id>.pbtxt`, active presence locks at `presence/<id>.lock`, and summary/status rows in `conversation_summaries.db`.
 
 - `program.FindAgySession` finds `<id>` from the process's open `presence/<id>.lock` (else open `conversations/<id>.db`), falling back to `--resume`/`-r`/`--conversation` in its arguments, and reads `status`, `not_fully_idle` and the first existing `workspace_uris` directory from `conversation_summaries.db` (read-only), falling back to tmux's `#{pane_current_path}` when none exists locally.
-- On export, `ExportAgyDB` takes a consistent SQLite backup (via `sqlite3 .backup` or `python3` stdlib `sqlite3`) and converts the snapshot to `DELETE` journal mode so it travels as a single self-contained blob (`transcript`) without leaving `-wal`/`-shm` sidecars. `AgyStamp` stamps both `.db` and `.db-wal` so `teleport-finish` catches uncheckpointed turns.
+- On export, `ExportAgyDB` takes a consistent SQLite backup (via `sqlite3 .backup` or `python3` stdlib `sqlite3`) and converts the snapshot to `DELETE` journal mode so it travels as a single self-contained blob (`transcript`) without leaving `-wal`/`-shm` sidecars. `AgyStamp` tracks both `.db` and `.db-wal`. When a stamp changes, finish compares the live steps, including the WAL, against the snapshot. A checkpoint can change both files without changing a turn. Any changed step or failed comparison keeps the source open.
+- An active presence lock blocks import. A leftover lock file has no effect once the writer exits.
 - On import, `InstallAgyConversation` compares `steps` rows via SQLite (leaving identical conversations alone, replacing prefix continuations cleanly for round-trips, and refusing diverged ones unless `--replace-session` with a `.bak` backup), rewrites workspace URIs in `trajectory_metadata_blob` to the target directory so Antigravity runs commands in the target workspace, removes stale `-wal`/`-shm` files before renaming the database into place, installs the optional `annotation` blob, and starts `agy --resume <id>`. Before `teleport-finish` kills or respawns an agent pane, it sends `SIGTERM` to the agent process and waits briefly so it can flush state and locks cleanly.
 
 ### The work tree
@@ -707,14 +742,21 @@ ref with `^<commit>` for each of those it knows, so the bundle holds only what
 the target does not. When that is nothing, no bundle is made. The ids go to git
 on standard input, since there can be thousands.
 
-**Apply.** `ApplyTo` runs on the target in two phases.
+**Apply.** `ApplyTo` runs on the target in two phases. On a return trip
+the target can already hold the original edits. A dirty target requires
+the same branch and commit, then a private index must produce the exact
+snapshot tree. This path exits before checkout or reset, preserving local
+staging. When the pane's subdirectory is absent, the work tree root must
+exist and `git cat-file` must identify the subdirectory as a tree in the
+incoming snapshot before any checkout.
 
 The first phase refuses with nothing changed, except objects that the bundle
 added to the repository (unreferenced, and the private ref is deleted):
 
 1. The ids are well formed, the branch name is a plain branch name (not an
    option, not `@{-1}`), the directory is the top level of a work tree, no
-   operation (merge, rebase, ...) is in progress, and the work tree is clean.
+   operation (merge, rebase, ...) is in progress, and the work tree is clean
+   or eligible for the comparison above.
 2. It is not a sparse checkout, by config or by skip-worktree entries:
    `read-tree` would skip the paths outside the sparse set, and the result
    would differ without a word.
@@ -850,13 +892,12 @@ when the target's daemon has its own and the source used the default. The
 command is `claude --resume <id>` and nothing else: the options the agent
 was started with on the source (a model, a permission mode) are not carried.
 
-Typing a command into a new shell can fail where nobody sees it (startup files
-that read the terminal, an agent that is not installed). So after creating the
-window of an agent the daemon polls the pane's terminal for up to 10 s for a
-`claude` process and reports `started`. When none appears the import still
-succeeds, but the client leaves the old pane running, drops the source's
-files, exits non-zero and prints `resume`, the command that continues the
-conversation, since the transcript is already on the target.
+The daemon polls for a stable foreground agent for up to 10 seconds.
+For a resume it also checks the session ID in Claude's live process record,
+the open rollout in Codex or its app server, or agy's open presence lock
+or database. A background process, launcher or blocked trust prompt cannot
+confirm a resume. A signed-out Claude footer also leaves the original
+running. The client reports the new pane and how to continue there.
 
 ### Paths between homes
 
@@ -907,10 +948,12 @@ not have recreated the pane. The old pane is left as it is in both cases.
 and the end: a large repository, a slow link. What the user or the agent starts
 in the pane in that time, an editor, another turn of the agent, exists
 nowhere else. So the export records in `meta.json` the pane, the kind of
-program, the pid of its owner and, for an agent, a stamp of the transcript
+program, the pid of its owner, its directory and, for an agent, the session
+ID and a stamp of the transcript
 (size and modification time). `finish` refuses to kill or respawn a pane unless
 `meta.json` names it and a fresh inspect of it, as for the export, succeeds
-with the same kind, pid and stamp. That fresh inspect also fails for an agent
+with the same identity and conversation. For agy, matching SQLite steps
+can confirm an unchanged conversation after a checkpoint. The fresh inspect also fails for an agent
 that is busy again and for other programs started since. When it refuses, the
 pane keeps running next to its copy and the client says that the pane now also
 runs on the target. `--force` skips the comparison, but `meta.json` must
@@ -923,24 +966,21 @@ goes after an hour, when the next teleport starts there.
 
 ### Limits
 
-- One agent, Claude Code. Another agent's pane is refused.
-- Only shells get a scrollback.
-- Only the conversation file (`.jsonl`) travels. The directories Claude Code
-  keeps beside it for a session are not carried.
-- The agent's own options are not carried; it resumes with `--resume` alone.
-- The environment of another process cannot be read on macOS, so there the
-  daemon's own `CLAUDE_CONFIG_DIR` is used for the source's agent.
+- Shells, Claude Code, Codex and Antigravity are supported. Only shells
+  get scrollback.
+- Agent conversations travel with their required Codex history or agy
+  annotations. Side directories, credentials and launch options such as
+  the chosen model or permission mode stay on the source.
 - Ignored files, the staging area (it arrives unstaged), the contents of
   submodules, LFS objects that were never pushed, background jobs, shell
   variables and the shell's command history do not travel. Outside a git
   repository nothing in the directory is copied.
-- The source keeps its uncommitted copy of the work tree, which is stale once
-  the pane has moved. Moving the pane back needs that copy cleaned first,
-  since the target must be clean.
+- Both checkouts keep their edits. Moving back requires a clean target or an
+  exact match of branch, HEAD and work tree contents.
 - With `--keep`, the same session runs on two machines and the conversations
   diverge.
-- The target must already have the clone, and it must be clean and not a
-  sparse checkout. Nothing clones a repository or stashes for the user.
+- The target needs an existing clone without sparse checkout. Teleport
+  never clones a repository or stashes edits.
 - A bundle or a transcript over 512 MiB is refused. A scrollback over 16 MiB
   is cut to its newest lines.
 

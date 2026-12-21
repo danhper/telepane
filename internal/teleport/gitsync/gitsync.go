@@ -43,6 +43,11 @@ type Apply struct {
 	Branch   string // source branch, "" for detached
 	Head     string // source HEAD commit
 	Snapshot string // snapshot commit
+	// MatchOnly requires the work tree to match already. Leave both the
+	// files and the user's staging area alone, even if the tree is clean.
+	MatchOnly bool
+	// RequireSubdir must be a directory in the snapshot if nonempty.
+	RequireSubdir string
 }
 
 // gitError keeps git's stderr so callers see why a command failed.
@@ -483,7 +488,8 @@ func gitNoHooks(ctx context.Context, root string, args ...string) error {
 }
 
 // ApplyTo makes the work tree at root look like the source's: HEAD at a.Head,
-// content equal to the snapshot, index equal to HEAD.
+// content equal to the snapshot, index equal to HEAD. With MatchOnly it
+// only checks that HEAD, branch and work tree already match.
 //
 // It runs in two phases. The pre-check phase fetches the bundle and verifies
 // everything it can (clean tree, no sparse checkout, history shared with the
@@ -522,7 +528,7 @@ func ApplyTo(ctx context.Context, root string, a Apply) (err error) {
 	if err != nil {
 		return err
 	}
-	if dirty {
+	if dirty && !a.MatchOnly {
 		return fmt.Errorf("the work tree at %s has uncommitted changes", root)
 	}
 	if err := checkNotSparse(ctx, root); err != nil {
@@ -572,6 +578,32 @@ func ApplyTo(ctx context.Context, root string, a Apply) (err error) {
 			return err
 		}
 		return fmt.Errorf("the repository at %s has no history in common with the pane's", root)
+	}
+
+	if sub := a.RequireSubdir; sub != "" {
+		if !filepath.IsLocal(sub) || filepath.Clean(sub) != sub {
+			return fmt.Errorf("invalid work tree subdirectory %q", sub)
+		}
+		kind, err := out(ctx, root, "cat-file", "-t", a.Snapshot+":"+sub)
+		if err != nil || kind != "tree" {
+			return fmt.Errorf("the snapshot does not contain directory %q: create it on the target first", sub)
+		}
+	}
+	if a.MatchOnly {
+		// On a round trip the original checkout can still contain exactly
+		// what we sent. Compare the snapshot using a private index and
+		// return before checkout, read-tree or reset can disturb staging.
+		if repo.Branch != a.Branch || repo.Head != a.Head {
+			return fmt.Errorf("the work tree at %s is on a different branch or commit", root)
+		}
+		got, want, err := compareTrees(ctx, root, a.Snapshot)
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("the work tree at %s has different uncommitted changes: commit or stash them first", root)
+		}
+		return nil
 	}
 
 	if repo.Branch == "" && repo.Head != a.Head {
@@ -652,13 +684,18 @@ func applyChanges(ctx context.Context, root string, repo *Repo, a Apply, branchE
 	return verify(ctx, root, a.Snapshot)
 }
 
+func compareTrees(ctx context.Context, root, snapshot string) (got, want string, err error) {
+	got, err = worktreeTree(ctx, root)
+	if err != nil {
+		return "", "", fmt.Errorf("verifying the work tree: %w", err)
+	}
+	want, err = out(ctx, root, "rev-parse", "--verify", snapshot+"^{tree}")
+	return got, want, err
+}
+
 // verify checks that the work tree now holds exactly the snapshot's tree.
 func verify(ctx context.Context, root, snapshot string) error {
-	got, err := worktreeTree(ctx, root)
-	if err != nil {
-		return fmt.Errorf("verifying the work tree: %w", err)
-	}
-	want, err := out(ctx, root, "rev-parse", "--verify", snapshot+"^{tree}")
+	got, want, err := compareTrees(ctx, root, snapshot)
 	if err != nil {
 		return err
 	}
