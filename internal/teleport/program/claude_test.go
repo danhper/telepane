@@ -216,14 +216,17 @@ func TestParseProcArgs2(t *testing.T) {
 	var buf []byte
 	buf = append(buf, 2, 0, 0, 0) // argc = 2 (little-endian)
 	buf = append(buf, "/opt/bin/claude\x00\x00\x00"...)
-	buf = append(buf, "claude\x00--resume\x00"...)
+	buf = append(buf, "claude\x00a path\x00"...)
 	buf = append(buf, "CLAUDE_CONFIG_DIR=/Users/me/.claude.personal\x00"...)
 	buf = append(buf, "WITH_EQUALS=a=b=c\x00"...)
 	buf = append(buf, "\x00executable_path=/opt/bin/claude\x00"...)
 
-	env, err := parseProcArgs2(buf)
+	argv, env, err := parseProcArgs2(buf)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(argv) != 2 || argv[0] != "claude" || argv[1] != "a path" {
+		t.Fatalf("argv = %q", argv)
 	}
 	if env["CLAUDE_CONFIG_DIR"] != "/Users/me/.claude.personal" || env["WITH_EQUALS"] != "a=b=c" {
 		t.Fatalf("env = %v", env)
@@ -444,5 +447,48 @@ func TestTranscriptStamp(t *testing.T) {
 	}
 	if s3, _ := TranscriptStamp(p); s3 == s2 {
 		t.Error("replacement not noticed")
+	}
+}
+
+func TestClaudeExitAccounting(t *testing.T) {
+	const cwd = "/repo"
+	const first = "{\"type\":\"user\",\"message\":\"first\"}\n"
+	const second = "{\"type\":\"assistant\",\"message\":\"second\"}\n"
+	const cost = "{\"type\":\"cost-state\",\"sessionId\":\"" + id1 + "\",\"totalCostUSD\":1.0}\n"
+	var metadata string
+	for _, kind := range []string{"last-prompt", "ai-title", "mode", "permission-mode", "session-owner", "atis-latch", "data-flow-records", "api-request-route"} {
+		metadata += strings.Replace(cost, "cost-state", kind, 1)
+	}
+	for _, tc := range []struct {
+		name, existing, incoming, want string
+		diverged                       bool
+	}{
+		{"immediate return", first + cost, first, first + cost, false},
+		{"continued", first + cost + cost, first + second, first + second, false},
+		{"new accounting", first + cost, first + second + cost, first + second + cost, false},
+		{"resumed twice", first + cost + metadata + cost, first + second, first + second, false},
+		{"unfinished metadata", first + cost + metadata, first + second, first + cost + metadata, true},
+		{"no exit record", first + metadata, first + second, first + metadata, true},
+		{"extra message between flushes", first + cost + second + cost, first, first + cost + second + cost, true},
+		{"new local turn", first + second + cost, first, first + second + cost, true},
+		{"different turns", first + cost, second, first + cost, true},
+		{"unrelated session", first + strings.Replace(cost, id1, id2, 1), first + second, first + strings.Replace(cost, id1, id2, 1), true},
+		{"incomplete", first + strings.TrimSpace(cost), first, first + strings.TrimSpace(cost), true},
+		{"invalid", first + "{broken}\n", first, first + "{broken}\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := t.TempDir()
+			dst := filepath.Join(cfg, "projects", Slug(cwd), id1+".jsonl")
+			src := filepath.Join(cfg, "incoming")
+			write(t, dst, tc.existing)
+			write(t, src, tc.incoming)
+			_, backup, err := InstallTranscript(cfg, cwd, id1, src, false)
+			if errors.Is(err, ErrDiverged) != tc.diverged || (!tc.diverged && err != nil) || backup != "" {
+				t.Fatalf("backup %q, err %v", backup, err)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != tc.want {
+				t.Fatalf("installed %q, err %v", got, err)
+			}
+		})
 	}
 }

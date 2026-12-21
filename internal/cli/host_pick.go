@@ -220,8 +220,8 @@ func runHostPicker(in io.Reader, out io.Writer, prompt hostPickerPrompt, choices
 			data := buf[:n]
 			for len(data) > 0 {
 				list := filtered()
-				switch {
-				case data[0] == '\r' || data[0] == '\n':
+				switch data[0] {
+				case '\r', '\n':
 					if len(list) > 0 {
 						if selected >= len(list) {
 							selected = len(list) - 1
@@ -229,9 +229,9 @@ func runHostPicker(in io.Reader, out io.Writer, prompt hostPickerPrompt, choices
 						return list[selected].Host, true, nil
 					}
 					data = data[1:]
-				case data[0] == 0x03: // Ctrl-C
+				case 0x03: // Ctrl-C
 					return "", false, nil
-				case data[0] == 0x1b:
+				case 0x1b:
 					if len(data) == 1 {
 						return "", false, nil
 					}
@@ -247,23 +247,23 @@ func runHostPicker(in io.Reader, out io.Writer, prompt hostPickerPrompt, choices
 							selected++
 						}
 					}
-				case data[0] == 0x10: // Ctrl-P
+				case 0x10: // Ctrl-P
 					if selected > 0 {
 						selected--
 					}
 					data = data[1:]
-				case data[0] == 0x0e || data[0] == '\t': // Ctrl-N / Tab
+				case 0x0e, '\t': // Ctrl-N / Tab
 					if selected+1 < len(list) {
 						selected++
 					}
 					data = data[1:]
-				case data[0] == 0x7f || data[0] == 0x08: // Backspace
+				case 0x7f, 0x08: // Backspace
 					if len(query) > 0 {
 						query = query[:len(query)-1]
 						selected = 0
 					}
 					data = data[1:]
-				case data[0] == 0x15: // Ctrl-U
+				case 0x15: // Ctrl-U
 					query = query[:0]
 					selected = 0
 					data = data[1:]

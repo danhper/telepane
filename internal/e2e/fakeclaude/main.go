@@ -97,5 +97,8 @@ func main() {
 		}
 		fmt.Printf("fakeclaude started %s\n", id)
 	}
+	if os.Getenv("FAKECLAUDE_SIGNED_OUT") != "" {
+		fmt.Println("  ⏵⏵ auto mode on   Not logged in · run /login")
+	}
 	_, _ = io.Copy(io.Discard, os.Stdin)
 }

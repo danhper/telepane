@@ -19,5 +19,15 @@ func ProcessEnv(pid int) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseProcArgs2(raw)
+	_, env, err := parseProcArgs2(raw)
+	return env, err
+}
+
+func processArgs(pid int) []string {
+	raw, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil {
+		return nil
+	}
+	args, _, _ := parseProcArgs2(raw)
+	return args
 }

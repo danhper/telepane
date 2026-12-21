@@ -181,6 +181,17 @@ func AgyStamp(dbPath string) (string, error) {
 	return mainStamp + "|" + walStamp, nil
 }
 
+// SameAgyConversation checks the live database (including the WAL) against
+// the exported snapshot. SQLite can checkpoint or recreate the WAL without
+// changing a single step. An unreadable comparison never permits a close.
+func SameAgyConversation(ctx context.Context, live, snapshot string) bool {
+	if !isSQLiteFile(live) || !isSQLiteFile(snapshot) {
+		return false
+	}
+	rel, ok := compareSQLiteSteps(ctx, live, snapshot)
+	return ok && rel == relIdentical
+}
+
 // ExportAgyDB writes a consistent, self-contained copy of the SQLite database
 // at srcDB (including any uncheckpointed WAL) to dstDB with mode 0600.
 func ExportAgyDB(ctx context.Context, srcDB, dstDB string) error {
@@ -275,16 +286,25 @@ func InstallAgyConversation(ctx context.Context, appDir, id, srcDB, srcAnnotatio
 	path = filepath.Join(convDir, id+".db")
 	uriRewrites := agyURIRewrites(pathMap)
 
+	unlock, err := lockConversation(filepath.Join(appDir, "presence"), id, "Antigravity")
+	if err != nil {
+		return "", "", err
+	}
+	defer unlock()
 	rel, err := compareAgyDBs(ctx, path, srcDB)
 	switch {
 	case err != nil:
 		return "", "", err
 	case rel == relIdentical:
 		if len(uriRewrites) > 0 {
-			_ = rewriteAgyDBWorkspace(ctx, path, uriRewrites)
+			if err := rewriteAgyDBWorkspace(ctx, path, uriRewrites); err != nil {
+				return "", "", fmt.Errorf("rewrite workspace paths in conversation: %w", err)
+			}
 		}
 		if srcAnnotation != "" {
-			_ = writeAnnotation(appDir, id, srcAnnotation)
+			if err := writeAnnotation(appDir, id, srcAnnotation); err != nil {
+				return "", "", err
+			}
 		}
 		return path, "", nil
 	case rel == relDiverged && !force:
@@ -378,6 +398,9 @@ func compareAgyDBs(ctx context.Context, curPath, incPath string) (relation, erro
 		if rel, ok := compareSQLiteSteps(ctx, curPath, incPath); ok {
 			return rel, nil
 		}
+		if hasNonEmptyFile(curPath + "-wal") {
+			return 0, errors.New("cannot compare the Antigravity conversation with uncheckpointed changes: check sqlite3 or python3")
+		}
 	}
 	in, err := os.Open(incPath)
 	if err != nil {
@@ -392,7 +415,7 @@ func compareSQLiteSteps(ctx context.Context, curPath, incPath string) (relation,
   (SELECT COUNT(*) FROM main.steps),
   (SELECT COUNT(*) FROM inc.steps),
   (SELECT COUNT(*) FROM main.steps m LEFT JOIN inc.steps i ON m.idx = i.idx
-   WHERE i.idx IS NULL OR m.step_type != i.step_type OR IFNULL(m.step_payload, X'') != IFNULL(i.step_payload, X''));`
+   WHERE i.idx IS NULL OR m.step_type IS NOT i.step_type OR m.step_payload IS NOT i.step_payload);`
 
 	var line string
 	if bin, err := exec.LookPath("sqlite3"); err == nil {
@@ -680,7 +703,7 @@ func rewriteProtoFields(data []byte, onBytes func(fieldNum uint64, val []byte) (
 			out = append(out, data[start:pos]...)
 		case 2: // length-delimited
 			ln, lnN := binary.Uvarint(data[pos:])
-			if lnN <= 0 || pos+lnN+int(ln) > len(data) {
+			if lnN <= 0 || ln > uint64(len(data)-pos-lnN) {
 				return nil, false, errors.New("truncated length-delimited protobuf field")
 			}
 			valStart := pos + lnN
@@ -719,11 +742,9 @@ func fileURIToPath(raw string) string {
 	if err != nil || u.Scheme != "file" {
 		return ""
 	}
-	p, err := url.PathUnescape(u.Path)
-	if err != nil {
-		return u.Path
-	}
-	return p
+	// url.Parse already decoded the path. A literal "%20" in a folder
+	// name must stay "%20" rather than becoming a space.
+	return u.Path
 }
 
 func sqliteSingleQuote(s string) string {

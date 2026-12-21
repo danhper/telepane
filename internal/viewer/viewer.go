@@ -630,7 +630,7 @@ const (
 // bracketed paste) detaches, and "~~" sends a literal "~".
 func (v *viewer) onInput(chunk []byte) bool {
 	if v.o.ReadOnly {
-		return bytes.IndexAny(chunk, "q\x03") >= 0
+		return bytes.ContainsAny(chunk, "q\x03")
 	}
 	if v.shown == nil && bytes.IndexByte(chunk, 0x03) >= 0 {
 		return true

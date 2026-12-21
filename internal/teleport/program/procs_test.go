@@ -141,6 +141,17 @@ func TestDetect(t *testing.T) {
 			want: &Program{KindCodex, 300, "codex", true, nil},
 		},
 		{
+			name: "native Codex below npm launcher",
+			procs: []Proc{
+				{100, 1, 100, 300, "-zsh"},
+				{300, 100, 300, 300, "node /usr/lib/node_modules/@openai/codex/bin/codex.js"},
+				{301, 300, 300, 300, "/usr/lib/node_modules/@openai/codex/bin/codex"},
+				{310, 301, 310, 300, "some-tool"},
+			},
+			pane: 100,
+			want: &Program{KindCodex, 301, "codex", true, nil},
+		},
+		{
 			name: "antigravity binary from a shell",
 			procs: []Proc{
 				{100, 1, 100, 300, "-zsh"},

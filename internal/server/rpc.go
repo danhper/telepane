@@ -47,6 +47,17 @@ func (s *Server) serveRPC(ctx context.Context, c *wire.Conn, log *slog.Logger) {
 			if c.Write(resp) != nil {
 				return
 			}
+			// While a teleport client waits for the other daemon to scan
+			// a work tree or resume an agent it cannot send us anything.
+			idle := rpcIdleTimeout
+			if resp.OK && up.size == 0 {
+				switch m.Method {
+				case wire.MethodTeleportInspect, wire.MethodTeleportPrepare, wire.MethodTeleportExport,
+					wire.MethodTeleportRead, wire.MethodTeleportWrite:
+					idle += wire.TeleportTimeout
+				}
+			}
+			c.SetReadTimeout(idle)
 			if after != nil {
 				after()
 			}

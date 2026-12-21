@@ -33,14 +33,19 @@ type CodexSession struct {
 	Busy bool
 }
 
-// FindCodexSession locates the session of Codex process pid. env is that
-// process's environment (nil when unreadable, then fallbackEnv decides
-// CODEX_HOME). openFilesFn inspects open file descriptors of a PID; nil uses
-// OpenFiles.
+// CodexPane describes the foreground Codex process and its terminal.
+type CodexPane struct {
+	PID        int
+	Args       []string
+	Cwd, Title string
+}
+
+// FindCodexSession locates the session of a Codex pane. When the process
+// environment is unavailable, fallbackEnv supplies CODEX_HOME. A nil
+// openFilesFn uses OpenFiles.
 func FindCodexSession(
 	ctx context.Context,
-	pid int,
-	args, paneCwd string,
+	pane CodexPane,
 	env map[string]string,
 	fallbackEnv func(string) string,
 	home string,
@@ -49,10 +54,8 @@ func FindCodexSession(
 	if openFilesFn == nil {
 		openFilesFn = OpenFiles
 	}
-	dir := ""
-	if env != nil {
-		dir = env["CODEX_HOME"]
-	} else if fallbackEnv != nil {
+	dir := env["CODEX_HOME"]
+	if env == nil && fallbackEnv != nil {
 		dir = fallbackEnv("CODEX_HOME")
 	}
 	s := &CodexSession{ConfigDir: dir, ConfigSet: dir != ""}
@@ -62,46 +65,37 @@ func FindCodexSession(
 	if !filepath.IsAbs(s.ConfigDir) {
 		return nil, fmt.Errorf("the Codex config directory %q is not absolute", s.ConfigDir)
 	}
-	sessionsDir := filepath.Join(s.ConfigDir, "sessions")
+	cmd := parseCodexArgs(pane.Args)
+	if cmd.unsupported != "" {
+		// The local daemon can have a writer in this directory even when
+		// the foreground command has nothing to do with that thread.
+		return nil, fmt.Errorf("cannot move codex %s as a local interactive Codex session", cmd.unsupported)
+	}
+	if cmd.dir != "" {
+		if !filepath.IsAbs(cmd.dir) {
+			cmd.dir = filepath.Join(pane.Cwd, cmd.dir)
+		}
+		pane.Cwd = evalOrClean(cmd.dir)
+	}
 
-	// 1. Explicit session id in CLI args (`codex resume <uuid>`).
-	if id := codexSessionIDFromArgs(args); id != "" {
-		s.ID = id
-		if p, err := findCodexRollout(sessionsDir, id); err != nil {
+	// A process-local writer is stronger evidence than the initial command
+	// line: /resume and /fork can change threads without replacing the TUI.
+	if files, err := openFilesFn(ctx, pane.PID); err == nil {
+		id, tr, foundDir, err := codexSessionFromOpenFiles(s.ConfigDir, !s.ConfigSet, files)
+		if err != nil {
 			return nil, err
-		} else if p != "" {
-			s.Transcript = p
 		}
+		if foundDir != "" && evalOrClean(foundDir) != evalOrClean(s.ConfigDir) {
+			s.ConfigDir, s.ConfigSet = foundDir, true
+		}
+		s.ID, s.Transcript = id, tr
 	}
 
-	// 2. Open files of the Codex process itself (`--no-daemon` or older builds).
-	// When CODEX_HOME was not read from env, also detect a non-default
-	// CODEX_HOME from the opened rollout or lock path.
-	if s.ID == "" {
-		if files, err := openFilesFn(ctx, pid); err == nil {
-			id, tr, foundDir, ferr := codexSessionFromOpenFiles(s.ConfigDir, !s.ConfigSet, files)
-			if ferr != nil {
-				return nil, ferr
-			}
-			if foundDir != "" && evalOrClean(foundDir) != evalOrClean(s.ConfigDir) {
-				s.ConfigDir = foundDir
-				s.ConfigSet = true
-				sessionsDir = filepath.Join(s.ConfigDir, "sessions")
-			}
-			s.ID, s.Transcript = id, tr
-		}
-	}
-
-	// 3. Shared app-server-daemon: match open non-subagent rollouts by pane cwd.
-	// When CODEX_HOME was not explicitly set, also scan sibling ~/.codex*
-	// directories if the default daemon has no matching rollout.
-	if s.ID == "" {
+	if s.ID == "" && !cmd.standalone {
 		candidateDirs := []string{s.ConfigDir}
-		if !s.ConfigSet && home != "" {
+		if !s.ConfigSet && env == nil && home != "" {
 			candidateDirs = append(candidateDirs, siblingDotDirs(home, ".codex")...)
 		}
-		type daemonMatch struct{ dir, id, tr string }
-		var found []daemonMatch
 		for _, cd := range candidateDirs {
 			dpid := readPIDFile(filepath.Join(cd, "app-server-daemon", "daemon.pid"))
 			if dpid <= 0 {
@@ -111,97 +105,124 @@ func FindCodexSession(
 			if err != nil {
 				continue
 			}
-			id, tr, ferr := matchCodexDaemonRollout(cd, paneCwd, files)
-			if ferr != nil {
-				return nil, ferr
+			id, tr, err := matchCodexDaemonRollout(cd, pane, cmd, files)
+			if err != nil {
+				return nil, err
 			}
-			if id != "" {
-				found = append(found, daemonMatch{dir: cd, id: id, tr: tr})
+			if id == "" {
+				continue
 			}
-		}
-		switch len(found) {
-		case 1:
-			m := found[0]
-			if evalOrClean(m.dir) != evalOrClean(s.ConfigDir) {
-				s.ConfigDir = m.dir
-				s.ConfigSet = true
-				sessionsDir = filepath.Join(s.ConfigDir, "sessions")
+			if s.ID != "" && evalOrClean(s.Transcript) != evalOrClean(tr) {
+				return nil, fmt.Errorf("several active Codex sessions work in %s (%s, %s) and telepane cannot tell which one is in this pane", pane.Cwd, s.ID, id)
 			}
-			s.ID, s.Transcript = m.id, m.tr
-		case 0:
-		default:
-			var ids []string
-			for _, m := range found {
-				ids = append(ids, m.id)
+			if evalOrClean(cd) != evalOrClean(s.ConfigDir) {
+				s.ConfigDir, s.ConfigSet = cd, true
 			}
-			return nil, fmt.Errorf("several active Codex sessions work in %s (%s) and telepane cannot tell which one is in this pane", paneCwd, strings.Join(ids, ", "))
+			s.ID, s.Transcript = id, tr
 		}
 	}
 
 	if s.ID == "" {
-		return nil, fmt.Errorf("telepane cannot tell which Codex session the pane runs (no matching open rollout under %s and no session id in %q)", sessionsDir, args)
+		s.ID = cmd.resume
+	}
+	sessionsDir := filepath.Join(s.ConfigDir, "sessions")
+	if s.ID == "" || s.ID == cmd.fork {
+		return nil, fmt.Errorf("telepane cannot tell which Codex session the pane runs (no matching open rollout under %s for %s)", sessionsDir, pane.Cwd)
 	}
 	if s.Transcript == "" {
-		if p, err := findCodexRollout(sessionsDir, s.ID); err != nil {
+		path, err := findCodexRollout(sessionsDir, s.ID)
+		if err != nil {
 			return nil, err
-		} else if p != "" {
-			s.Transcript = p
 		}
+		if path == "" && cmd.resume != "" {
+			return nil, fmt.Errorf("cannot find the rollout for resumed Codex session %s under %s", s.ID, sessionsDir)
+		}
+		s.Transcript = path
 	}
 	if s.Transcript != "" {
 		info, err := readCodexRollout(s.Transcript)
 		if err != nil {
 			return nil, fmt.Errorf("read Codex rollout %s: %w", s.Transcript, err)
 		}
-		if info.cwd != "" {
-			s.Cwd = info.cwd
-		}
-		s.Busy = info.busy
+		s.Cwd, s.Busy = info.cwd, info.busy
 		if rel, err := relUnder(sessionsDir, s.Transcript); err == nil {
 			s.RelPath = filepath.ToSlash(rel)
 		}
 	}
+	// After a move the original session_meta may still name an existing
+	// directory on this host. The TUI's explicit -C overrides that history.
+	if cmd.dir != "" {
+		s.Cwd = pane.Cwd
+	}
 	return s, nil
 }
 
-// codexSessionIDFromArgs extracts a UUID argument from `codex resume ... <id>`
-// or `codex fork ... <id>`.
-func codexSessionIDFromArgs(args string) string {
-	toks := strings.Fields(args)
-	subIdx := -1
-	for i := 1; i < len(toks); i++ {
-		t := toks[i]
-		if t == "resume" || t == "fork" {
-			subIdx = i
-			break
+type codexArgs struct {
+	resume, fork, dir string
+	standalone        bool
+	unsupported       string
+}
+
+// A fork argument names the parent. Never move that conversation in place
+// of the newly created fork, even when both are open in the same daemon.
+func parseCodexArgs(args []string) codexArgs {
+	var cmd codexArgs
+	var sub string
+	var literal, haveArg bool
+	for i := 1; i < len(args); i++ {
+		t := args[i]
+		if i == 1 && (firstName(args[0]) == "node" || firstName(args[0]) == "bun") {
+			continue
 		}
-		if codexFlagTakesValue(t) {
-			i++
+		if !literal && t == "--" {
+			literal = true
+			continue
 		}
-	}
-	if subIdx < 0 {
-		return ""
-	}
-	for i := subIdx + 1; i < len(toks); i++ {
-		t := toks[i]
-		if t == "--" {
-			if i+1 < len(toks) && uuidRe.MatchString(toks[i+1]) {
-				return toks[i+1]
-			}
-			return ""
-		}
-		if strings.HasPrefix(t, "-") {
-			if codexFlagTakesValue(t) && !strings.Contains(t, "=") {
+		if !literal && strings.HasPrefix(t, "-") {
+			key, val, eq := strings.Cut(t, "=")
+			if strings.HasPrefix(key, "-C") && len(key) > 2 {
+				key, val = "-C", t[2:]
+			} else if !eq && codexFlagTakesValue(key) && i+1 < len(args) {
 				i++
+				val = args[i]
+			}
+			switch key {
+			case "-C", "--cd":
+				cmd.dir = val
+			case "--no-daemon":
+				cmd.standalone = true
+			case "--remote", "--cloud":
+				cmd.unsupported = key
+				return cmd
 			}
 			continue
 		}
-		if uuidRe.MatchString(t) {
-			return t
+		// Options may follow the ID, but only the first positional
+		// argument after resume or fork can identify a thread.
+		if haveArg {
+			continue
 		}
-		return ""
+		if sub == "" && !literal {
+			switch t {
+			case "resume", "fork":
+				sub = t
+				continue
+			case "exec", "e", "review", "login", "app-server", "exec-server", "mcp-server", "remote-control", "sandbox":
+				cmd.unsupported = t
+				return cmd
+			}
+		}
+		haveArg = true
+		if uuidRe.MatchString(t) {
+			switch sub {
+			case "resume":
+				cmd.resume = t
+			case "fork":
+				cmd.fork = t
+			}
+		}
 	}
-	return ""
+	return cmd
 }
 
 func codexFlagTakesValue(flag string) bool {
@@ -259,6 +280,9 @@ func codexSessionFromOpenFiles(configDir string, allowAnyDir bool, files []strin
 	rollouts := map[string]entry{}
 	locks := map[string]string{}
 	for _, f := range files {
+		if !strings.HasSuffix(f, ".jsonl") && !strings.HasSuffix(f, ".lock") {
+			continue
+		}
 		if _, err := relUnder(sessionsDir, f); err == nil {
 			if rid := codexRolloutID(f); rid != "" {
 				rollouts[rid] = entry{tr: f, dir: configDir}
@@ -274,6 +298,15 @@ func codexSessionFromOpenFiles(configDir string, allowAnyDir bool, files []strin
 				rollouts[rid] = entry{tr: f, dir: dir}
 			} else if dir, lid, ok := codexDirFromLockPath(f); ok {
 				locks[lid] = dir
+			}
+		}
+	}
+	if len(rollouts) > 1 {
+		// A standalone session may keep helper threads open too.
+		for id, r := range rollouts {
+			if h, err := readCodexHeader(r.tr, 0); err == nil && h.subagent() {
+				delete(rollouts, id)
+				delete(locks, id)
 			}
 		}
 	}
@@ -347,44 +380,130 @@ func siblingDotDirs(home, base string) []string {
 	return out
 }
 
-func matchCodexDaemonRollout(configDir, paneCwd string, files []string) (id, transcript string, err error) {
-	if paneCwd == "" {
+func matchCodexDaemonRollout(configDir string, pane CodexPane, cmd codexArgs, files []string) (id, transcript string, err error) {
+	if pane.Cwd == "" {
 		return "", "", nil
 	}
-	wantCwd := evalOrClean(paneCwd)
+	cwd := evalOrClean(pane.Cwd)
 	sessionsDir := filepath.Join(configDir, "sessions")
-	type match struct{ id, path string }
-	var matches []match
-	seen := map[string]bool{}
+	writers := make(map[string]string)
+	var ids []string
 	for _, f := range files {
-		if _, err := relUnder(sessionsDir, f); err != nil {
-			continue
-		}
 		rid := codexRolloutID(f)
-		if rid == "" || seen[rid] {
+		if rid == "" || writers[rid] != "" {
 			continue
 		}
-		seen[rid] = true
-		info, err := readCodexRollout(f)
-		if err != nil || info.subagent || info.cwd == "" {
-			continue
-		}
-		if evalOrClean(info.cwd) == wantCwd {
-			matches = append(matches, match{id: rid, path: f})
+		if _, err := relUnder(sessionsDir, f); err == nil {
+			writers[rid] = f
+			ids = append(ids, rid)
 		}
 	}
-	switch len(matches) {
-	case 0:
+	project := codexProject(cwd)
+	// /new or /resume changes the active thread without replacing the
+	// process. For about a minute both old and new writers can be open.
+	// Look for a unique live title before trusting the original argv.
+	if named := codexTitleMatch(configDir, project, pane.Title, ids); named != "" && named != cmd.fork {
+		info, err := readCodexRollout(writers[named])
+		if err == nil && !info.subagent && (named == cmd.resume || evalOrClean(info.cwd) == cwd) {
+			return named, writers[named], nil
+		}
+	}
+
+	// An empty thread owns only a writer lock. Before its first turn
+	// it must not be mistaken for another pane in the same directory.
+	empty := hasUnmatchedCodexLock(configDir, files, writers)
+	if path := writers[cmd.resume]; path != "" && (!empty || pane.Title != project) {
+		return cmd.resume, path, nil
+	}
+	var matches []string
+	for _, rid := range ids {
+		if rid == cmd.fork {
+			continue
+		}
+		info, err := readCodexRollout(writers[rid])
+		if err != nil || info.subagent || info.cwd == "" || evalOrClean(info.cwd) != cwd {
+			continue
+		}
+		if cmd.fork != "" && info.forkedFrom != cmd.fork {
+			continue
+		}
+		matches = append(matches, rid)
+	}
+	if len(matches) == 0 && !empty {
 		return "", "", nil
-	case 1:
-		return matches[0].id, matches[0].path, nil
-	default:
-		var ids []string
-		for _, m := range matches {
-			ids = append(ids, m.id)
-		}
-		return "", "", fmt.Errorf("several active Codex sessions work in %s (%s) and telepane cannot tell which one is in this pane", paneCwd, strings.Join(ids, ", "))
 	}
+	if len(matches) == 1 && (!empty || cmd.fork != "") && cmd.resume == "" {
+		return matches[0], writers[matches[0]], nil
+	}
+	if len(matches) < 2 {
+		return "", "", fmt.Errorf("cannot tell which thread this Codex pane is using: finish a turn or give the thread a unique name")
+	}
+	return "", "", fmt.Errorf("several active Codex sessions work in %s (%s) and telepane cannot tell which one is in this pane: give the thread a unique name", pane.Cwd, strings.Join(matches, ", "))
+}
+
+func hasUnmatchedCodexLock(dir string, files []string, writers map[string]string) bool {
+	for _, f := range files {
+		if d, id, ok := codexDirFromLockPath(f); ok && writers[id] == "" && evalOrClean(d) == evalOrClean(dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// Codex titles use the project name even when -C selects a subdirectory.
+// In a linked worktree .git is a file, and the title names that worktree.
+func codexProject(cwd string) string {
+	for d := cwd; d != filepath.Dir(d); d = filepath.Dir(d) {
+		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+			return filepath.Base(d)
+		}
+	}
+	return filepath.Base(cwd)
+}
+
+// Codex's default terminal title is "<thread name> | <directory>". Use
+// the last indexed name only to disambiguate open writers in that directory.
+// A truncated, missing or duplicate title must not select a conversation.
+func codexTitleMatch(configDir, project, title string, ids []string) string {
+	name, ok := strings.CutSuffix(title, " | "+project)
+	if !ok || name == "" {
+		return ""
+	}
+	f, err := os.Open(filepath.Join(configDir, "session_index.jsonl"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	names := make(map[string]string, len(ids))
+	for _, id := range ids {
+		names[id] = ""
+	}
+	scan := bufio.NewScanner(f)
+	for scan.Scan() {
+		var row struct {
+			ID   string `json:"id"`
+			Name string `json:"thread_name"`
+		}
+		if json.Unmarshal(scan.Bytes(), &row) != nil {
+			continue
+		}
+		if _, ok := names[row.ID]; ok {
+			names[row.ID] = row.Name
+		}
+	}
+	if scan.Err() != nil {
+		return ""
+	}
+	var match string
+	for id, n := range names {
+		if n == name {
+			if match != "" {
+				return ""
+			}
+			match = id
+		}
+	}
+	return match
 }
 
 func findCodexRollout(sessionsDir, id string) (string, error) {
@@ -418,10 +537,31 @@ func findCodexRollout(sessionsDir, id string) (string, error) {
 	}
 }
 
+type codexHeader struct {
+	Type    string `json:"type"`
+	Payload struct {
+		ID          string          `json:"id"`
+		Cwd         string          `json:"cwd"`
+		Source      json.RawMessage `json:"source"`
+		ForkedFrom  string          `json:"forked_from_id"`
+		HistoryBase *struct {
+			ThreadID string `json:"thread_id"`
+			End      int64  `json:"end_byte_offset"`
+		} `json:"history_base"`
+	} `json:"payload"`
+}
+
+func (h codexHeader) subagent() bool {
+	var source struct {
+		Subagent json.RawMessage `json:"subagent"`
+	}
+	return json.Unmarshal(h.Payload.Source, &source) == nil && len(source.Subagent) != 0
+}
+
 type codexRolloutMeta struct {
-	cwd      string
-	subagent bool
-	busy     bool
+	cwd, forkedFrom string
+	subagent        bool
+	busy            bool
 }
 
 func readCodexRollout(path string) (codexRolloutMeta, error) {
@@ -441,23 +581,21 @@ func readCodexRollout(path string) (codexRolloutMeta, error) {
 			trimmed := bytes.TrimSpace(line)
 			if first && len(trimmed) > 0 {
 				first = false
-				var meta struct {
-					Type    string `json:"type"`
-					Payload struct {
-						Cwd    string          `json:"cwd"`
-						Source json.RawMessage `json:"source"`
-					} `json:"payload"`
-				}
+				var meta codexHeader
 				if json.Unmarshal(trimmed, &meta) == nil && meta.Type == "session_meta" {
 					out.cwd = meta.Payload.Cwd
-					if len(meta.Payload.Source) > 0 && meta.Payload.Source[0] == '{' {
-						var src map[string]json.RawMessage
-						if json.Unmarshal(meta.Payload.Source, &src) == nil {
-							if _, ok := src["subagent"]; ok {
-								out.subagent = true
-							}
-						}
-					}
+					out.forkedFrom = meta.Payload.ForkedFrom
+					out.subagent = meta.subagent()
+				}
+			} else if bytes.Contains(trimmed, []byte(`"turn_context"`)) {
+				var turn struct {
+					Type    string `json:"type"`
+					Payload struct {
+						Cwd string `json:"cwd"`
+					} `json:"payload"`
+				}
+				if json.Unmarshal(trimmed, &turn) == nil && turn.Type == "turn_context" && turn.Payload.Cwd != "" {
+					out.cwd = turn.Payload.Cwd
 				}
 			} else if bytes.Contains(trimmed, []byte(`"event_msg"`)) &&
 				(bytes.Contains(trimmed, []byte(`"task_started"`)) ||
@@ -499,6 +637,11 @@ func InstallCodexSession(configDir, relPath, id, src string, force bool) (path, 
 	if !filepath.IsAbs(configDir) {
 		return "", "", fmt.Errorf("config directory %q is not absolute", configDir)
 	}
+	unlock, err := lockConversation(filepath.Join(configDir, "thread-writer-locks"), id, "Codex")
+	if err != nil {
+		return "", "", err
+	}
+	defer unlock()
 	sessionsDir := filepath.Join(configDir, "sessions")
 	existing, err := findCodexRollout(sessionsDir, id)
 	if err != nil {
@@ -513,7 +656,7 @@ func InstallCodexSession(configDir, relPath, id, src string, force bool) (path, 
 		}
 		path = filepath.Join(sessionsDir, filepath.FromSlash(rel))
 	}
-	backup, err = installAppendOnlyFile(path, src, force)
+	backup, err = installAppendOnlyFile(path, src, force, "")
 	if err != nil {
 		return "", "", err
 	}
@@ -544,8 +687,19 @@ func readPIDFile(path string) int {
 	if err != nil {
 		return 0
 	}
+	// Newer app servers include process and executable identity in a JSON
+	// object. Older ones wrote just the PID.
 	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || n <= 0 {
+	if err != nil {
+		var info struct {
+			PID int `json:"pid"`
+		}
+		if json.Unmarshal(raw, &info) != nil {
+			return 0
+		}
+		n = info.PID
+	}
+	if n <= 0 {
 		return 0
 	}
 	return n
@@ -561,11 +715,11 @@ func evalOrClean(p string) string {
 // relUnder returns path relative to base, checking both raw and symlink-resolved
 // paths so /var vs /private/var on macOS match cleanly.
 func relUnder(base, path string) (string, error) {
-	for _, pair := range [][2]string{
-		{filepath.Clean(base), filepath.Clean(path)},
-		{evalOrClean(base), evalOrClean(path)},
-	} {
-		rel, err := filepath.Rel(pair[0], pair[1])
+	for attempt := range 2 {
+		if attempt == 1 {
+			base, path = evalOrClean(base), evalOrClean(path)
+		}
+		rel, err := filepath.Rel(base, path)
 		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return rel, nil
 		}
