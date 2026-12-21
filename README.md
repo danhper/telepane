@@ -4,8 +4,6 @@ Open and move tmux panes across your machines over [Tailscale](https://tailscale
 
 telepane renders a remote tmux pane directly inside your local terminal, keeps a live inventory of panes across all your machines, and lets you move shells or coding agents from one machine to another without losing context.
 
-> **Status:** Early-stage software with comprehensive end-to-end tests, now getting ready for wider use.
-
 ## Why telepane?
 
 Built for terminal workflows that redraw heavily—especially coding agents like Claude Code, Codex, and Antigravity—even over slow or lossy connections:
@@ -32,18 +30,30 @@ Median keystroke echo latency compared against a plain SSH + `tmux attach` byte 
 ### Requirements
 
 - **tmux 3.8+** on each machine whose panes you want to open
-- **Tailscale** on every machine, signed in as the same user
+- **Tailscale** on every machine, signed in as the same user, with TCP port `29808` allowed between your devices (see [Tailscale access policy](#tailscale-access-policy-if-needed))
 - **Linux or macOS**
 
-### 1. Install
+### Setup with your agent
+
+Paste this prompt into your coding agent (Claude Code, Codex, Antigravity, etc.) on each machine you want to connect:
+
+```text
+Install and set up telepane (https://github.com/danhper/telepane) on this machine following its README: check that tmux 3.8+ and Tailscale are available, install telepane, set up the daemon with `telepane service install`, and run `telepane doctor` to verify everything works. If you run into missing requirements or Tailscale ACL issues, tell me what needs fixing.
+```
+
+### Manual setup
+
+#### 1. Install
 
 Install on every machine you want to connect:
 
-**Prebuilt binary** (requires the [`gh`](https://cli.github.com) CLI):
+**Prebuilt binary:**
 
 ```sh
-gh api repos/danhper/telepane/contents/scripts/install.sh --jq .content | base64 -d | sh
+curl -fsSL https://raw.githubusercontent.com/danhper/telepane/main/scripts/install.sh | sh
 ```
+
+Or download a binary directly from [GitHub Releases](https://github.com/danhper/telepane/releases).
 
 **From source** (Go, `CGO_ENABLED=0`):
 
@@ -53,14 +63,14 @@ go install github.com/danhper/telepane/cmd/telepane@latest
 just install
 ```
 
-### 2. Start the daemon
+#### 2. Start the daemon
 
 ```sh
 telepane service install   # runs `telepane daemon` as a user service
 telepane doctor            # checks tmux, Tailscale, and peer connectivity
 ```
 
-### 3. Tailscale access policy (if needed)
+### Tailscale access policy (if needed)
 
 The daemon listens only on your Tailscale IP (TCP port `29808`) and accepts only machines belonging to your Tailscale user. Many tailnets allow this by default; if `telepane doctor` reports unreachable peers, allow TCP `29808` between your own devices in your tailnet policy.
 
@@ -109,6 +119,7 @@ telepane kill duvel:%12
 ```tmux
 bind-key N run-shell -b "telepane new --popup"
 bind-key T run-shell -b "telepane teleport --popup"
+bind-key X if-shell -F '#{@telepane_target}' kill-pane   # detach a telepane viewer without confirmation
 ```
 
 ## Key Features
