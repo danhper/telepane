@@ -683,6 +683,9 @@ An explicit resume ID, the parent of a fork, and the working directory
 provide further evidence. A fork argument identifies the parent and cannot
 select the parent as the thread to move. Telepane refuses ambiguous cases.
 A standalone `--no-daemon` process never borrows a shared writer.
+Remote and cloud sessions and non-interactive commands such as `codex exec`
+are refused before looking up a local writer. An unrelated local thread
+could otherwise be the sole match for the same directory.
 
 The latest `turn_context.cwd` can supersede the original `session_meta.cwd`
 after a move. An explicit `-C` takes precedence. The latest turn boundary

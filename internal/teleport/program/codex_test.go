@@ -50,6 +50,10 @@ func TestCodexResumeID(t *testing.T) {
 		"codex":                                                  "",
 		"codex resume not-a-uuid":                                "",
 		"codex resume -C=/work " + testCodexUUID + " extra text": testCodexUUID,
+		"codex resume -C/work " + testCodexUUID:                  testCodexUUID,
+		"codex resume named-thread " + testCodexUUID:             "",
+		"codex -- resume " + testCodexUUID:                       "",
+		"codex resume " + testCodexUUID + " " + testCodexUUID2:   testCodexUUID,
 	}
 	for args, want := range cases {
 		if got := parseCodexArgs(strings.Fields(args)).resume; got != want {
@@ -246,6 +250,18 @@ func TestCodexMovedDirectory(t *testing.T) {
 	if err != nil || got.Cwd != cwd || got.ID != testCodexUUID {
 		t.Fatalf("explicit directory: got %+v, %v", got, err)
 	}
+	// Codex also accepts options after the session ID. The initial prompt
+	// after -- must stay literal, even if it looks like another option.
+	pane.Args = []string{"codex", "resume", testCodexUUID, "-C", "a path", "--no-daemon", "--", "--cd=/wrong"}
+	if got, err := FindCodexSession(t.Context(), pane, nil, nil, home, none); err != nil || got.Cwd != cwd || got.ID != testCodexUUID {
+		t.Fatalf("directory after ID: got %+v, %v", got, err)
+	}
+	if cmd := parseCodexArgs(pane.Args); !cmd.standalone {
+		t.Fatal("ignored --no-daemon after ID")
+	}
+	if cmd := parseCodexArgs([]string{"codex", "resume", "-C" + cwd, testCodexUUID}); cmd.dir != cwd {
+		t.Fatalf("attached directory: got %q", cmd.dir)
+	}
 	header, err := os.ReadFile(rollout)
 	if err != nil {
 		t.Fatal(err)
@@ -254,6 +270,32 @@ func TestCodexMovedDirectory(t *testing.T) {
 	info, err := readCodexRollout(rollout)
 	if err != nil || info.cwd != cwd {
 		t.Fatalf("latest turn: got %+v, %v", info, err)
+	}
+}
+
+func TestCodexUnrelatedWriter(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".codex")
+	rollout := writeCodexRollout(t, cfg, "rollout-"+testCodexUUID+".jsonl", home, false)
+	write(t, filepath.Join(cfg, "app-server-daemon", "daemon.pid"), "999")
+	open := func(_ context.Context, pid int) ([]string, error) {
+		if pid == 999 {
+			return []string{rollout}, nil
+		}
+		return nil, nil
+	}
+	for _, args := range [][]string{
+		{"codex", "--remote", "unix:///tmp/other.sock"},
+		{"codex", "resume", testCodexUUID, "--remote=unix:///tmp/other.sock"},
+		{"codex", "--cloud"},
+		{"codex", "app-server"},
+		{"codex", "exec", "list the files"},
+		{"codex", "login"},
+	} {
+		pane := CodexPane{PID: 10, Cwd: home, Args: args}
+		if got, err := FindCodexSession(t.Context(), pane, nil, nil, home, open); err == nil {
+			t.Errorf("%v picked an unrelated local session %s", args, got.ID)
+		}
 	}
 }
 

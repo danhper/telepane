@@ -66,6 +66,11 @@ func FindCodexSession(
 		return nil, fmt.Errorf("the Codex config directory %q is not absolute", s.ConfigDir)
 	}
 	cmd := parseCodexArgs(pane.Args)
+	if cmd.unsupported != "" {
+		// The local daemon can have a writer in this directory even when
+		// the foreground command has nothing to do with that thread.
+		return nil, fmt.Errorf("cannot move codex %s as a local interactive Codex session", cmd.unsupported)
+	}
 	if cmd.dir != "" {
 		if !filepath.IsAbs(cmd.dir) {
 			cmd.dir = filepath.Join(pane.Cwd, cmd.dir)
@@ -155,6 +160,7 @@ func FindCodexSession(
 type codexArgs struct {
 	resume, fork, dir string
 	standalone        bool
+	unsupported       string
 }
 
 // A fork argument names the parent. Never move that conversation in place
@@ -162,20 +168,21 @@ type codexArgs struct {
 func parseCodexArgs(args []string) codexArgs {
 	var cmd codexArgs
 	var sub string
+	var literal, haveArg bool
 	for i := 1; i < len(args); i++ {
 		t := args[i]
 		if i == 1 && (firstName(args[0]) == "node" || firstName(args[0]) == "bun") {
 			continue
 		}
-		if t == "--" {
-			i++
-			if i == len(args) {
-				break
-			}
-			t = args[i]
-		} else if strings.HasPrefix(t, "-") {
+		if !literal && t == "--" {
+			literal = true
+			continue
+		}
+		if !literal && strings.HasPrefix(t, "-") {
 			key, val, eq := strings.Cut(t, "=")
-			if !eq && codexFlagTakesValue(key) && i+1 < len(args) {
+			if strings.HasPrefix(key, "-C") && len(key) > 2 {
+				key, val = "-C", t[2:]
+			} else if !eq && codexFlagTakesValue(key) && i+1 < len(args) {
 				i++
 				val = args[i]
 			}
@@ -184,12 +191,28 @@ func parseCodexArgs(args []string) codexArgs {
 				cmd.dir = val
 			case "--no-daemon":
 				cmd.standalone = true
+			case "--remote", "--cloud":
+				cmd.unsupported = key
+				return cmd
 			}
 			continue
-		} else if sub == "" && (t == "resume" || t == "fork") {
-			sub = t
+		}
+		// Options may follow the ID, but only the first positional
+		// argument after resume or fork can identify a thread.
+		if haveArg {
 			continue
 		}
+		if sub == "" && !literal {
+			switch t {
+			case "resume", "fork":
+				sub = t
+				continue
+			case "exec", "e", "review", "login", "app-server", "exec-server", "mcp-server", "remote-control", "sandbox":
+				cmd.unsupported = t
+				return cmd
+			}
+		}
+		haveArg = true
 		if uuidRe.MatchString(t) {
 			switch sub {
 			case "resume":
@@ -198,7 +221,6 @@ func parseCodexArgs(args []string) codexArgs {
 				cmd.fork = t
 			}
 		}
-		break
 	}
 	return cmd
 }
