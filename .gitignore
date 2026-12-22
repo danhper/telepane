@@ -7,3 +7,7 @@ coverage.txt
 .claude/worktrees/
 .agents/worktrees/
 /dist/
+/demo/render/node_modules/
+/demo/render/package-lock.json
+/demo/demo.gif
+/demo/demo.mp4

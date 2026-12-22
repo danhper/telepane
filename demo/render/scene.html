@@ -1,0 +1,93 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
+<script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  body { width: 1920px; height: 1080px; overflow: hidden; background: #0d0f17; color: #e6e9f5;
+         font-family: -apple-system, "SF Pro Display", "Inter", sans-serif }
+  #world { position: absolute; inset: 0; transform-origin: 0 0 }
+  .machine { position: absolute; top: 236px; width: 912px }
+  #laptop { left: 32px; perspective: 2200px } #desktop { left: 976px }
+  .name { height: 56px; font-size: 30px; font-weight: 650; display: flex; align-items: baseline; gap: 14px }
+  .name small { font-size: 22px; font-weight: 400; color: #8b93b0 }
+  #laptop .name b { color: #7aa2f7 } #desktop .name b { color: #9ece6a }
+  .lid { position: relative; padding: 10px; border-radius: 14px; background: #2a2e40; transform-origin: 50% 100% }
+  .glass { border-radius: 6px; overflow: hidden; background: #16161e; padding: 6px 8px; height: 548px }
+  .base { position: relative; height: 16px; margin: 0 -14px; border-radius: 3px 3px 14px 14px; background: #3a3f56 }
+  .foot { width: 200px; height: 34px; margin: 0 auto; background: #2a2e40 }
+  .foot + .foot { width: 340px; height: 8px; border-radius: 4px; background: #3a3f56 }
+  .closed { position: absolute; left: 0; right: 0; top: 330px; text-align: center; font-size: 30px; color: #8b93b0; opacity: 0 }
+  #caption { position: absolute; left: 0; right: 0; top: 52px; text-align: center; font-size: 56px; font-weight: 700; letter-spacing: -.015em }
+  #sub { position: absolute; left: 0; right: 0; top: 130px; text-align: center; font-size: 32px; color: #a3abc8 }
+  #speed { position: absolute; right: 40px; bottom: 36px; font-size: 28px; font-weight: 650; color: #e0af68 }
+  #keys { position: absolute; left: 0; right: 0; bottom: 150px; text-align: center }
+  kbd { display: inline-block; margin: 0 7px; padding: 8px 22px; border-radius: 12px; background: #2a2e40; border: 2px solid #565f89;
+        border-bottom-width: 6px; box-shadow: 0 10px 50px 20px #0d0f17; font: 650 34px "SF Mono", Menlo, monospace }
+  .xterm-viewport { overflow: hidden !important } .xterm .xterm-scrollable-element > .scrollbar { display: none !important }
+  #end { position: absolute; inset: 0; background: #0d0f17; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 30px; opacity: 0 }
+  #end h1 { font-size: 120px; letter-spacing: -.03em } #end p { font-size: 42px; color: #a3abc8 }
+  #end code { font: 32px "SF Mono", Menlo, monospace; color: #9ece6a }
+</style>
+<div id="world">
+  <div class="machine" id="laptop">
+    <div class="name"><b>Mac Laptop</b></div>
+    <div class="closed">lid closed</div>
+    <div class="lid"><div class="glass"></div></div><div class="base"></div>
+  </div>
+  <div class="machine" id="desktop">
+    <div class="name"><b>Linux Desktop</b></div>
+    <div class="lid"><div class="glass"></div></div><div class="foot"></div><div class="foot"></div>
+  </div>
+</div>
+<div id="caption"></div><div id="sub"></div><div id="keys"></div><div id="speed"></div>
+<div id="end"><h1>telepane</h1><p>Your tmux panes and coding agents, on any of your machines.</p><code>github.com/danhper/telepane</code></div>
+<script>
+const theme = { background: '#16161e', foreground: '#c0caf5', cursor: '#c0caf5', black: '#15161e', red: '#f7768e', green: '#9ece6a',
+  yellow: '#e0af68', blue: '#7aa2f7', magenta: '#bb9af7', cyan: '#7dcfff', white: '#a9b1d6', brightBlack: '#565f89', brightRed: '#f7768e',
+  brightGreen: '#9ece6a', brightYellow: '#e0af68', brightBlue: '#7aa2f7', brightMagenta: '#bb9af7', brightCyan: '#7dcfff', brightWhite: '#c0caf5' };
+const $ = s => document.querySelector(s), clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const ease = x => { x = clamp(x); return x * x * (3 - 2 * x) };
+let plan, terms;
+window.init = async (take, p) => {
+  plan = p;
+  terms = ['laptop', 'desktop'].map(id => {
+    const term = new Terminal({ cols: take.cols, rows: take.rows, theme, fontFamily: '"DejaVuSansM Nerd Font Mono", Menlo, monospace',
+      fontSize: 12.8, lineHeight: 1.2, scrollback: 0, cursorBlink: false, allowProposedApi: true });
+    const box = $('#' + id + ' .glass'); term.open(box);
+    return { term, box, events: take[id], next: 0 };
+  });
+  await document.fonts.ready;
+  return terms.map(t => { const r = t.term.element.querySelector('.xterm-screen').getBoundingClientRect(); return [r.width, r.height] });
+};
+// Video time -> recorded time, through the plan's segments.
+const recorded = v => { for (const s of plan.segments) if (v < s.v1) return s.r0 + Math.max(0, v - s.v0) * s.speed; return plan.segments.at(-1).r1 };
+const at = (list, v) => { let r = null; for (const x of list) if (x.v <= v) r = x; return r };
+window.seek = async v => {
+  const r = recorded(v);
+  await Promise.all(terms.map(t => new Promise(done => {
+    let data = ''; while (t.next < t.events.length && t.events[t.next][0] <= r) data += t.events[t.next++][1];
+    t.term.write(data, done);
+  })));
+  const c = at(plan.captions, v), fade = c ? ease((v - c.v) / .3) : 0;
+  $('#caption').textContent = c?.title ?? ''; $('#sub').textContent = c?.sub ?? '';
+  $('#caption').style.opacity = $('#sub').style.opacity = fade;
+  const k = plan.keys.find(k => v >= k.v && v < k.v + k.dur);
+  $('#keys').innerHTML = k ? k.keys.map(x => `<kbd>${x}</kbd>`).join('') : '';
+  const seg = plan.segments.find(s => v < s.v1); $('#speed').textContent = seg && seg.speed > 1.5 ? `▶▶ ${seg.speed}×` : '';
+  // Lid: 0 open, 1 closed.
+  const lid = ease((v - plan.lidClose) / .9) * (1 - ease((v - plan.lidOpen) / .9));
+  $('#laptop .lid').style.transform = `rotateX(${-88 * lid}deg)`; $('#laptop .lid').style.filter = `brightness(${1 - .7 * lid})`;
+  $('#laptop .lid').style.opacity = 1 - clamp((lid - .8) / .2);
+  $('#laptop .closed').style.opacity = clamp(lid * 4 - 3);
+  // Camera: scale and offset, moving between keyframes.
+  let cam = plan.camera[0];
+  for (let i = 1; i < plan.camera.length; i++) { const b = plan.camera[i], e = ease((v - b.v) / b.dur);
+    if (v >= b.v) cam = { s: cam.s + (b.s - cam.s) * e, x: cam.x + (b.x - cam.x) * e, y: cam.y + (b.y - cam.y) * e } }
+  $('#world').style.transform = `translate(${cam.x}px,${cam.y}px) scale(${cam.s})`;
+  // Zoomed in this far, the names would run into the caption; the pane labels remain.
+  document.querySelectorAll('.name').forEach(n => n.style.opacity = 1 - clamp((cam.s - 1.3) / .1));
+  $('#end').style.opacity = ease((v - plan.end) / .5);
+  await new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f)));
+};
+</script>

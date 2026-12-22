@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@xterm/xterm": "^6.0.0",
+    "playwright": "1.56.1"
+  }
+}

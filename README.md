@@ -4,6 +4,8 @@ Open and move tmux panes across your machines over [Tailscale](https://tailscale
 
 telepane renders a remote tmux pane directly inside your local terminal, keeps a live inventory of panes across all your machines, and lets you move shells or coding agents from one machine to another without losing context.
 
+[![A Claude Code session with uncommitted changes moves from a MacBook to a Linux desktop, keeps working while the laptop is closed, and is reopened from the laptop next to a local shell](https://github.com/user-attachments/assets/ff0c68de-eba9-47e0-b59d-1947cdf32e3b)](https://github.com/user-attachments/assets/7be8740f-7145-4d55-98f2-d7c60cebffbe)
+
 ## Why telepane?
 
 Built for terminal workflows that redraw heavily—especially coding agents like Claude Code, Codex, and Antigravity—even over slow or lossy connections:
