@@ -1,5 +1,5 @@
 // Package release finds and downloads telepane builds: from a GitHub release
-// of the (private) repository, or by cross-compiling the current source tree.
+// or by cross-compiling the current source tree.
 // Everything that touches the outside world (the gh CLI, the GitHub API, go
 // build) sits behind a small interface or function so that tests run offline.
 package release

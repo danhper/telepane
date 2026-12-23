@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,9 +35,9 @@ func ExecRunner(ctx context.Context, dir string, env []string, name string, args
 	return out, nil
 }
 
-// GitHub downloads release assets. The repository is private, so it uses the
-// gh CLI when that is installed and logged in, and the REST API with a token
-// otherwise.
+// GitHub downloads release assets. It uses the gh CLI when installed and
+// logged in, and the GitHub REST API otherwise (with Token if set, or
+// unauthenticated for public repositories).
 type GitHub struct {
 	// Version is the release tag; empty means the latest release.
 	Version string
@@ -97,8 +96,6 @@ func (g *GitHub) apiRoot() string {
 	return "https://api.github.com"
 }
 
-var errNoAccess = errors.New("cannot reach the private repository: install the gh CLI and run `gh auth login`, or set GITHUB_TOKEN")
-
 // Resolve returns the tag to install: the given version, or the latest one.
 func (g *GitHub) Resolve(ctx context.Context) (string, error) {
 	if g.Version != "" {
@@ -117,9 +114,6 @@ func (g *GitHub) Resolve(ctx context.Context) (string, error) {
 			return "", fmt.Errorf("latest release: %w", err)
 		}
 		return tag, nil
-	}
-	if g.Token == "" {
-		return "", errNoAccess
 	}
 	var rel struct {
 		Tag string `json:"tag_name"`
@@ -143,9 +137,6 @@ func (g *GitHub) Fetch(ctx context.Context, version string, platforms []Platform
 	if g.ghReady(ctx) {
 		files, err = g.downloadGH(ctx, version, platforms)
 	} else {
-		if g.Token == "" {
-			return nil, errNoAccess
-		}
 		files, err = g.downloadAPI(ctx, version, platforms)
 	}
 	if err != nil {
@@ -241,7 +232,10 @@ func (g *GitHub) get(ctx context.Context, path, accept string) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("Accept", accept)
-	req.Header.Set("Authorization", "Bearer "+g.Token)
+	req.Header.Set("User-Agent", "telepane")
+	if g.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+g.Token)
+	}
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	resp, err := g.client().Do(req)
 	if err != nil {
@@ -254,8 +248,15 @@ func (g *GitHub) get(ctx context.Context, path, accept string) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized {
-			return nil, fmt.Errorf("GitHub answered %s (is the token allowed to read the private repository?)", resp.Status)
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			if g.Token != "" {
+				return nil, fmt.Errorf("GitHub answered %s (check GITHUB_TOKEN / GH_TOKEN)", resp.Status)
+			}
+		case http.StatusForbidden, http.StatusTooManyRequests:
+			if g.Token == "" {
+				return nil, fmt.Errorf("GitHub answered %s (rate limit exceeded? set GITHUB_TOKEN or log in with gh)", resp.Status)
+			}
 		}
 		return nil, fmt.Errorf("GitHub answered %s", resp.Status)
 	}
