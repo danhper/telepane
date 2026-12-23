@@ -1,6 +1,6 @@
 module github.com/danhper/telepane
 
-go 1.27.5
+go 1.26.0
 
 require (
 	github.com/creack/pty v1.1.24
