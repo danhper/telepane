@@ -60,10 +60,7 @@ jobs:
           CGO_ENABLED=0 go build ./cmd/telepane
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/telepane
 
-  # macOS runners cost ten times the minutes on a private repository, so this
-  # job runs on main and on demand, not on every pull request push.
   macos:
-    if: github.event_name == 'push'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
