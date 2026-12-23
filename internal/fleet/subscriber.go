@@ -41,6 +41,8 @@ type SubscriberOptions struct {
 	// anything is sent to it or read from it. A non-nil error refuses the
 	// peer. The Manager sets it to the identity check for tailnet peers.
 	Authorize func(ctx context.Context, remote net.Addr) error
+	// Logger receives warnings and debug diagnostics; nil uses slog.Default().
+	Logger *slog.Logger
 }
 
 // Subscriber keeps one fleet session to a peer alive and mirrors what it
@@ -66,6 +68,9 @@ type Subscriber struct {
 func NewSubscriber(o SubscriberOptions) *Subscriber {
 	if o.Dial == nil {
 		o.Dial = defaultDial
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
 	}
 	return &Subscriber{
 		o:                o,
@@ -124,7 +129,7 @@ func (s *Subscriber) save() {
 		s.hf.LastSeen = time.Unix(0, s.lastRx.Load()).Unix()
 	}
 	if err := s.o.Cache.WriteHost(&s.hf); err != nil {
-		slog.Warn("fleet: cannot write host file", "host", s.o.Host, "err", err)
+		s.o.Logger.Warn("fleet: cannot write host file", "host", s.o.Host, "err", err)
 	}
 }
 
@@ -288,7 +293,7 @@ func (s *Subscriber) warn(key, msg string, args ...any) {
 		return
 	}
 	s.warned[key] = true
-	slog.Warn(msg, args...)
+	s.o.Logger.Warn(msg, args...)
 }
 
 func (s *Subscriber) applyFile(m *wire.StateFile) {
@@ -315,6 +320,6 @@ func (s *Subscriber) applyFile(m *wire.StateFile) {
 		if !m.Deleted && s.budget != nil {
 			s.budget.forget(m.Channel, m.Path)
 		}
-		slog.Warn("fleet: ignoring mirrored file", "host", s.o.Host, "channel", m.Channel, "path", m.Path, "err", err)
+		s.o.Logger.Warn("fleet: ignoring mirrored file", "host", s.o.Host, "channel", m.Channel, "path", m.Path, "err", err)
 	}
 }

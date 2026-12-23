@@ -96,6 +96,11 @@ func TestLoadRejectsMistakes(t *testing.T) {
 	cases := map[string]string{
 		"unknown setting":          "[listen]\nprot = 1\n",
 		"valid port":               "[listen]\nport = 70000\n",
+		"without a port":           "[listen]\naddr = \"127.0.0.1:9999\"\n",
+		"cannot both be set":       "[tmux]\nsocket_name = \"a\"\nsocket_path = \"/tmp/b\"\n",
+		"invalid tmux option":      "[inventory]\noptions = [\"@bad}opt\"]\n",
+		"invalid include pattern":  "[[mirror]]\nname = \"a\"\npath = \"/x\"\ninclude = [\"[unclosed\"]\n",
+		"must look like":           "[peers]\nallow_tags = [\"dev\"]\n",
 		"plain directory":          "[[mirror]]\nname = \"a/b\"\npath = \"/x\"\n",
 		"defined twice":            "[[mirror]]\nname = \"a\"\npath = \"/x\"\n[[mirror]]\nname = \"a\"\npath = \"/y\"\n",
 		"path is empty":            "[[mirror]]\nname = \"a\"\n",

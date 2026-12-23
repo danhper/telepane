@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -22,6 +23,8 @@ func newDaemonCmd() *cobra.Command {
 		noAuth     bool
 		socketName string
 		socketPath string
+		logLevel   string
+		debug      bool
 	)
 	cmd := &cobra.Command{
 		Use:   "daemon",
@@ -41,7 +44,14 @@ keep a cache of theirs. Usually run by the background service
 			if cmd.Flags().Changed("tmux-socket-path") {
 				cfg.Tmux.SocketPath = socketPath
 			}
-			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
+			if debug {
+				logLevel = "debug"
+			}
+			level, err := parseLogLevel(logLevel)
+			if err != nil {
+				return err
+			}
+			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), &slog.HandlerOptions{Level: level}))
 			o := server.Options{
 				Config:     cfg,
 				Target:     cfg.Target(),
@@ -79,5 +89,22 @@ keep a cache of theirs. Usually run by the background service
 	cmd.Flags().BoolVar(&noAuth, "insecure-no-auth", false, "accept every caller; only allowed with a loopback --listen, for testing")
 	cmd.Flags().StringVar(&socketName, "tmux-socket-name", "", "tmux socket name (-L), overrides the config")
 	cmd.Flags().StringVar(&socketPath, "tmux-socket-path", "", "tmux socket path (-S), overrides the config")
+	cmd.Flags().StringVar(&logLevel, "log-level", "info", "log level: debug, info, warn, error")
+	cmd.Flags().BoolVar(&debug, "debug", false, "enable debug logging (shorthand for --log-level debug)")
 	return cmd
+}
+
+func parseLogLevel(s string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("invalid --log-level %q: want debug, info, warn or error", s)
+	}
 }

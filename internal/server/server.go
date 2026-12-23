@@ -273,6 +273,7 @@ func (s *Server) run(ctx context.Context) error {
 	s.pub = fleet.NewPublisher(fleet.PublisherOptions{
 		Host: s.host, Version: s.o.Version, Target: s.o.Target,
 		Options: s.o.Config.Inventory.Options, Mirrors: s.o.Config.Mirror,
+		Logger: s.log,
 	})
 	s.notifier = s.newNotifier()
 	mgr := fleet.NewManager(fleet.ManagerOptions{
@@ -283,6 +284,7 @@ func (s *Server) run(ctx context.Context) error {
 		Self:     s.host,
 		Version:  s.o.Version,
 		Cache:    s.cache,
+		Logger:   s.log,
 		// Peers the daemon dials must pass the same identity rule as callers.
 		AllowLogins: s.o.Config.Peers.AllowUsers,
 		AllowTags:   s.o.Config.Peers.AllowTags,

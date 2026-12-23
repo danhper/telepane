@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -26,11 +27,11 @@ import (
 func init() { register(newAttachCmd) }
 
 func newAttachCmd() *cobra.Command {
-	var addr string
+	var addr, logFile string
 	var readOnly bool
 	scrollback := -1
 	cmd := &cobra.Command{
-		Use:   "attach [--addr HOST:PORT] [--read-only] [--scrollback LINES] TARGET",
+		Use:   "attach [--addr HOST:PORT] [--read-only] [--scrollback LINES] [--log-file PATH] TARGET",
 		Short: "Show a tmux pane from another machine in this terminal",
 		Long: `Show a tmux pane that runs on another machine in this terminal and send
 your keystrokes to it.
@@ -52,18 +53,19 @@ scrollback holds.`,
 			if cmd.Flags().Changed("scrollback") && (scrollback < 0 || scrollback > config.MaxScrollback) {
 				return fmt.Errorf("--scrollback %d is not between 0 and %d", scrollback, config.MaxScrollback)
 			}
-			return runAttach(cmd, args[0], addr, readOnly, scrollback)
+			return runAttach(cmd, args[0], addr, readOnly, scrollback, logFile)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "", "daemon address HOST:PORT")
 	cmd.Flags().BoolVar(&readOnly, "read-only", false, "watch only: send no input and never resize the pane")
 	cmd.Flags().IntVar(&scrollback, "scrollback", -1, "lines of the pane's history to keep in this terminal's scrollback (0: none)")
+	cmd.Flags().StringVar(&logFile, "log-file", "", "append viewer debug logs to this file")
 	return cmd
 }
 
 // runAttach is `telepane attach`; `telepane open` runs it too when it is not
 // inside tmux. A negative scrollback means the configured number of lines.
-func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollback int) error {
+func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollback int, logFile string) error {
 	in, ok := cmd.InOrStdin().(*os.File)
 	if !ok {
 		return errors.New("attach needs an interactive terminal: stdin is not a terminal")
@@ -72,17 +74,23 @@ func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollbac
 	if err != nil {
 		return err
 	}
-	daddr, err := daemonAddr(addr, host)
+	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
+	daddr := resolveAddr(addr, host, config.RuntimeDir(), cfg.Listen.Port)
 	label := host
 	if label == "" {
 		label = daddr
 	}
-	cfg, err := loadConfig()
-	if err != nil {
-		return err
+	var logger *slog.Logger
+	if logFile != "" {
+		f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return fmt.Errorf("open --log-file %s: %w", logFile, err)
+		}
+		defer f.Close()
+		logger = slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	if scrollback < 0 {
 		scrollback = cfg.Viewer.Scrollback
@@ -111,7 +119,7 @@ func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollbac
 	o := viewer.Options{
 		Addr: daddr, Pane: pane, Label: label, ReadOnly: readOnly,
 		Scrollback: scrollback, ClearSaves: inTmux,
-		Host: hostname, Version: Version, Term: t,
+		Host: hostname, Version: Version, Term: t, Logger: logger,
 	}
 	if err := clipboardOptions(&o, cfg.Viewer); err != nil {
 		return err

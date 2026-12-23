@@ -51,7 +51,7 @@ the focus alone.`,
 				return err
 			}
 			if !ok {
-				return runAttach(cmd, args[0], addr, readOnly, scrollback)
+				return runAttach(cmd, args[0], addr, readOnly, scrollback, "")
 			}
 			win, err := openWindow(cmd.Context(), local, args[0], addr, name, !printOnly, readOnly, scrollback)
 			if err != nil {

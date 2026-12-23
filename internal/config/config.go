@@ -5,7 +5,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -204,8 +206,24 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) validate() error {
+	if c.Listen.Addr != "" {
+		if strings.ContainsAny(c.Listen.Addr, " \t\r\n") {
+			return fmt.Errorf("listen.addr %q must not contain whitespace", c.Listen.Addr)
+		}
+		if _, _, err := net.SplitHostPort(c.Listen.Addr); err == nil {
+			return fmt.Errorf("listen.addr %q must be a host or IP without a port (use listen.port for the port)", c.Listen.Addr)
+		}
+	}
 	if c.Listen.Port <= 0 || c.Listen.Port > 65535 {
 		return fmt.Errorf("listen.port %d is not a valid port", c.Listen.Port)
+	}
+	if c.Tmux.SocketName != "" && c.Tmux.SocketPath != "" {
+		return errors.New("tmux.socket_name and tmux.socket_path cannot both be set")
+	}
+	for _, opt := range c.Inventory.Options {
+		if opt == "" || strings.ContainsAny(opt, " \t\r\n#{}|\x1f") {
+			return fmt.Errorf("inventory.options: invalid tmux option %q", opt)
+		}
 	}
 	if c.Viewer.Scrollback < 0 || c.Viewer.Scrollback > MaxScrollback {
 		return fmt.Errorf("viewer.scrollback %d is not between 0 and %d", c.Viewer.Scrollback, MaxScrollback)
@@ -258,6 +276,11 @@ func (c *Config) validate() error {
 		seen[m.Name] = true
 		if m.Path == "" {
 			return fmt.Errorf("mirror %q: path is empty", m.Name)
+		}
+		for _, pat := range m.Include {
+			if _, err := path.Match(pat, ""); err != nil {
+				return fmt.Errorf("mirror %q: invalid include pattern %q: %w", m.Name, pat, err)
+			}
 		}
 		m.Path = ExpandPath(m.Path)
 	}
