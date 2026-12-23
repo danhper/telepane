@@ -4,7 +4,14 @@ Open and move tmux panes across your machines over [Tailscale](https://tailscale
 
 telepane renders a remote tmux pane directly inside your local terminal, keeps a live inventory of panes across all your machines, and lets you move shells or coding agents from one machine to another without losing context.
 
-[![A Claude Code session with uncommitted changes moves from a MacBook to a Linux desktop, keeps working while the laptop is closed, and is reopened from the laptop next to a local shell](https://github.com/user-attachments/assets/ff0c68de-eba9-47e0-b59d-1947cdf32e3b)](https://github.com/user-attachments/assets/7be8740f-7145-4d55-98f2-d7c60cebffbe)
+![A Claude Code session with uncommitted changes moves from a MacBook to a Linux desktop, keeps working while the laptop is closed, and is reopened from the laptop next to a local shell](https://github.com/user-attachments/assets/ff0c68de-eba9-47e0-b59d-1947cdf32e3b)
+
+<details>
+<summary>Watch in HD (MP4)</summary>
+
+https://github.com/user-attachments/assets/7be8740f-7145-4d55-98f2-d7c60cebffbe
+
+</details>
 
 ## Why telepane?
 
@@ -15,6 +22,11 @@ Built for terminal workflows that redraw heavily—especially coding agents like
 - **Local scrollback:** Remote pane history streams into your local terminal's scrollback, so scrolling, searching, and copying happen locally with zero round trip.
 - **True tmux fidelity:** The remote tmux server is the screen model—no second terminal emulator to get out of sync. Anything that works in tmux works here.
 - **Session teleporting:** Move an active shell or coding agent (plus its uncommitted git changes) to another machine with a single command or tmux shortcut.
+
+### How it compares
+
+- **vs. SSH or Eternal Terminal + tmux:** No nested tmux sessions—remote panes live side by side with local ones in your local tmux using a single prefix, native splits, local scrollback, clipboard, and image paste. Because telepane sends screen diffs instead of a queued byte stream, bursts of output don't stall your typing.
+- **vs. Mosh:** Uses remote tmux as the screen model rather than a second terminal emulator, keeps full local scrollback, relays OSC 52 clipboard and image paste, lets you mix panes from multiple machines in one window, and can teleport live sessions between hosts.
 
 ### Typing latency under load
 
@@ -31,7 +43,7 @@ Median keystroke echo latency compared against a plain SSH + `tmux attach` byte 
 
 ### Requirements
 
-- **tmux 3.8+** on each machine whose panes you want to open
+- **tmux 3.8+** on each host whose panes you want to open (viewers don't need tmux at all). telepane relies on `pane_private_modes` and `synchronized_output_flag` added in 3.8. If your Linux distro ships an older tmux, you can install a newer build alongside it and set `tmux.binary` in `config.toml`.
 - **Tailscale** on every machine, signed in as the same user, with TCP port `29808` allowed between your devices (see [Tailscale access policy](#tailscale-access-policy-if-needed))
 - **Linux or macOS**
 
@@ -124,6 +136,13 @@ bind-key T run-shell -b "telepane teleport --popup"
 bind-key X if-shell -F '#{@telepane_target}' kill-pane   # detach a telepane viewer without confirmation
 ```
 
+**Shell completions** (completes remote `HOST:%PANE` targets with session/title descriptions and known hosts):
+
+```sh
+source <(telepane completion zsh)        # or bash
+telepane completion fish | source
+```
+
 ## Key Features
 
 ### Viewing & Scrollback
@@ -162,6 +181,13 @@ telepane update --hosts all   # update every reachable machine in your fleet
 ```
 
 `telepane update` previews the plan, verifies checksums, replaces binaries atomically, and restarts background services automatically.
+
+## Security
+
+- **Tailscale only:** The daemon binds exclusively to the machine's Tailscale IP (TCP `29808`); all traffic is encrypted by Tailscale (WireGuard).
+- **Caller verified before parsing:** Before reading any protocol message, the daemon queries `tailscale whois` for the connecting IP and accepts only devices owned by your Tailscale user (plus any logins or tags explicitly listed in `peers.allow_users` / `peers.allow_tags`).
+- **Mutual verification:** Daemons run the same `tailscale whois` check on peers they dial before trusting any mirrored pane inventory or state files.
+- **Bounded surface:** Connection counts, per-IP limits, and concurrent identity lookups are capped, and `telepane update` verifies SHA-256 checksums and target OS/arch before replacing binaries. See [`docs/architecture.md#security`](docs/architecture.md#security) for details.
 
 ## Configuration
 
@@ -204,3 +230,7 @@ just lint       # golangci-lint
 ```
 
 Tests run isolated tmux servers on private sockets and never touch your running tmux server. Read [`AGENTS.md`](AGENTS.md) before contributing.
+
+## License
+
+[MIT](LICENSE)
