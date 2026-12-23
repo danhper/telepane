@@ -72,5 +72,7 @@ jobs:
           go-version-file: go.mod
       - name: Install tmux
         run: brew install tmux && tmux -V
+      - name: Raise PTY limit
+        run: sudo /usr/sbin/sysctl -w kern.tty.ptmx_max=999
       - name: Test
-        run: GORACE=atexit_sleep_ms=0 go test -race ./...
+        run: GORACE=atexit_sleep_ms=0 go test -race -p 2 ./...
