@@ -26,7 +26,13 @@ func register(f func() *cobra.Command) {
 }
 
 // loadConfig reads the config file selected by --config or the default path.
+// An explicitly passed --config file must exist; the default path is optional.
 func loadConfig() (*config.Config, error) {
+	if configPath != "" {
+		if _, err := os.Stat(configPath); err != nil {
+			return nil, fmt.Errorf("config file %s: %w", configPath, err)
+		}
+	}
 	return config.Load(configPath)
 }
 
