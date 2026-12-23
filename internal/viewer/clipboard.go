@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/danhper/telepane/internal/wire"
@@ -89,6 +90,36 @@ var (
 	pasteEnd   = []byte("\x1b[201~")
 )
 
+// bracketTracker follows bracketed paste markers (\x1b[200~ and \x1b[201~)
+// across arbitrary read boundaries without holding bytes back.
+type bracketTracker struct {
+	in   bool
+	tail [6]byte
+	n    int
+}
+
+func (t *bracketTracker) reset() {
+	t.in = false
+	t.n = 0
+}
+
+func (t *bracketTracker) step(b byte) {
+	if t.n < len(t.tail) {
+		t.tail[t.n] = b
+		t.n++
+	} else {
+		copy(t.tail[:], t.tail[1:])
+		t.tail[len(t.tail)-1] = b
+	}
+	if t.n == len(pasteStart) {
+		if bytes.Equal(t.tail[:], pasteStart) {
+			t.in = true
+		} else if bytes.Equal(t.tail[:], pasteEnd) {
+			t.in = false
+		}
+	}
+}
+
 // pasteState is an image paste in progress: the paste key and everything
 // typed after it wait until the image is on the remote.
 type pasteState struct {
@@ -130,25 +161,22 @@ func (v *viewer) pasteEnabled() bool {
 
 // findPasteKey returns where the first paste key in chunk starts and its
 // length, or -1. Keys inside a bracketed paste are text, not keys; whether
-// one is open is followed across chunks up to the key found.
+// one is open is followed across chunks (including markers split across reads)
+// up to the key found.
 func (v *viewer) findPasteKey(chunk []byte) (int, int) {
 	if !v.pasteEnabled() {
 		return -1, 0
 	}
 	for i := 0; i < len(chunk); i++ {
-		rest := chunk[i:]
-		switch {
-		case bytes.HasPrefix(rest, pasteStart):
-			v.inBracket = true
-		case bytes.HasPrefix(rest, pasteEnd):
-			v.inBracket = false
-		case !v.inBracket:
+		if !v.pasteBracket.in {
+			rest := chunk[i:]
 			for _, k := range v.o.PasteKeys {
 				if bytes.HasPrefix(rest, k) {
 					return i, len(k)
 				}
 			}
 		}
+		v.pasteBracket.step(chunk[i])
 	}
 	return -1, 0
 }
@@ -220,9 +248,10 @@ func (v *viewer) onPasteResult(r pasteResult) error {
 		if !r.res.Clipboard {
 			// The remote host has no clipboard the program could read: give
 			// it the file instead, as a paste of its path.
-			key = []byte(r.res.Path)
 			if v.state != nil && slices.Contains(v.state.Modes.Private, 2004) {
-				key = slices.Concat(pasteStart, key, pasteEnd)
+				key = slices.Concat(pasteStart, []byte(r.res.Path), pasteEnd)
+			} else {
+				key = []byte(shellQuotePath(r.res.Path))
 			}
 		}
 	}
@@ -255,4 +284,13 @@ func (v *viewer) notice(text string) error {
 	v.evNotice = text
 	v.evTimer.Reset(noticeTTL)
 	return v.refreshNotice()
+}
+
+// shellQuotePath wraps p in single quotes when it contains whitespace or shell
+// metacharacters, so pasting a path without bracketed paste does not split it.
+func shellQuotePath(p string) string {
+	if !strings.ContainsAny(p, " \t\n'\"\\$`()&;|<>?*[]!#~") {
+		return p
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }
