@@ -1,9 +1,8 @@
 #!/bin/sh
-# Install telepane from a GitHub release of the private repository.
+# Install telepane from a GitHub release.
 #
 #   scripts/install.sh [VERSION]      VERSION such as v0.2.0; default: the latest
 #
-# Needs the gh CLI, logged in with access to the repository (gh auth login).
 # Environment: TELEPANE_VERSION (same as the argument), TELEPANE_INSTALL_DIR
 # (default ~/.local/bin).
 set -eu
@@ -17,8 +16,41 @@ die() {
     exit 1
 }
 
-command -v gh >/dev/null 2>&1 || die "the gh CLI is needed because the repository is private: https://cli.github.com"
-gh auth status >/dev/null 2>&1 || die "gh is not logged in: run 'gh auth login'"
+if command -v curl >/dev/null 2>&1; then
+    downloader="curl"
+elif command -v wget >/dev/null 2>&1; then
+    downloader="wget"
+else
+    die "need curl or wget to download telepane"
+fi
+
+download() {
+    url="$1"
+    dest="$2"
+    if [ "$downloader" = "curl" ]; then
+        curl -fsSL -o "$dest" "$url"
+    else
+        wget -qO "$dest" "$url"
+    fi
+}
+
+latest_version() {
+    if [ "$downloader" = "curl" ]; then
+        url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")" || return 1
+        case "$url" in
+        */releases/tag/*)
+            printf '%s\n' "${url##*/releases/tag/}"
+            return 0
+            ;;
+        esac
+    fi
+    if [ "$downloader" = "curl" ]; then
+        json="$(curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$repo/releases/latest")" || return 1
+    else
+        json="$(wget -qO- --header="Accept: application/vnd.github+json" "https://api.github.com/repos/$repo/releases/latest")" || return 1
+    fi
+    printf '%s\n' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
 
 case "$(uname -s)" in
 Linux) os=linux ;;
@@ -32,22 +64,24 @@ arm64 | aarch64) arch=arm64 ;;
 esac
 
 if [ -z "$version" ]; then
-    version="$(gh release view --repo "$repo" --json tagName --jq .tagName)" ||
-        die "cannot find the latest release"
+    version="$(latest_version)" || die "cannot find the latest release"
 fi
 case "$version" in
+*[!0-9A-Za-z._-]* | *..*) die "version must look like v1.2.3, got '$version'" ;;
 v[0-9]*.[0-9]*.[0-9]*) ;;
 *) die "version must look like v1.2.3, got '$version'" ;;
 esac
 
 archive="telepane_${version}_${os}_${arch}.tar.gz"
+base_url="https://github.com/$repo/releases/download/$version"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
 echo "downloading $archive"
-gh release download "$version" --repo "$repo" --dir "$tmp" \
-    --pattern "$archive" --pattern checksums.txt ||
+download "$base_url/$archive" "$tmp/$archive" ||
     die "download failed; does release $version exist?"
+download "$base_url/checksums.txt" "$tmp/checksums.txt" ||
+    die "download of checksums.txt failed; does release $version exist?"
 
 want="$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1 }' "$tmp/checksums.txt")"
 [ -n "$want" ] || die "checksums.txt has no entry for $archive"

@@ -216,7 +216,12 @@ func apiServer(t *testing.T, tag string, files fixture, wantToken string) *httpt
 	mux := http.NewServeMux()
 	auth := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer "+wantToken {
+			if wantToken == "" {
+				if r.Header.Get("Authorization") != "" {
+					http.Error(w, "unexpected authorization header", http.StatusBadRequest)
+					return
+				}
+			} else if r.Header.Get("Authorization") != "Bearer "+wantToken {
 				http.Error(w, "bad credentials", http.StatusUnauthorized)
 				return
 			}
@@ -247,37 +252,62 @@ func apiServer(t *testing.T, tag string, files fixture, wantToken string) *httpt
 
 func TestGitHubViaAPI(t *testing.T) {
 	files, bins := newFixture(t, "v2.0.0")
-	srv := apiServer(t, "v2.0.0", files, "tok")
-	// gh is missing, so the token is used.
-	g := &GitHub{Token: "tok", API: srv.URL, HaveGH: func() bool { return false }}
-	v, err := g.Resolve(context.Background())
-	if err != nil || v != "v2.0.0" {
-		t.Fatalf("Resolve = %q, %v", v, err)
-	}
 	p := Platform{"darwin", "amd64"}
-	got, err := g.Fetch(context.Background(), v, []Platform{p})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got[p], bins[p]) {
-		t.Error("wrong binary")
-	}
 
-	g.Token = "wrong"
-	if _, err := g.Fetch(context.Background(), v, []Platform{p}); err == nil || !strings.Contains(err.Error(), "private repository") {
-		t.Errorf("wrong token: %v", err)
-	}
-	g.Token = ""
-	if _, err := g.Fetch(context.Background(), v, []Platform{p}); err == nil || !strings.Contains(err.Error(), "gh auth login") {
-		t.Errorf("no token: %v", err)
-	}
+	t.Run("public without gh or token", func(t *testing.T) {
+		srv := apiServer(t, "v2.0.0", files, "")
+		g := &GitHub{API: srv.URL, HaveGH: func() bool { return false }}
+		v, err := g.Resolve(context.Background())
+		if err != nil || v != "v2.0.0" {
+			t.Fatalf("Resolve = %q, %v", v, err)
+		}
+		got, err := g.Fetch(context.Background(), v, []Platform{p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got[p], bins[p]) {
+			t.Error("wrong binary")
+		}
+	})
+
+	t.Run("with token", func(t *testing.T) {
+		srv := apiServer(t, "v2.0.0", files, "tok")
+		g := &GitHub{Token: "tok", API: srv.URL, HaveGH: func() bool { return false }}
+		v, err := g.Resolve(context.Background())
+		if err != nil || v != "v2.0.0" {
+			t.Fatalf("Resolve = %q, %v", v, err)
+		}
+		got, err := g.Fetch(context.Background(), v, []Platform{p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got[p], bins[p]) {
+			t.Error("wrong binary")
+		}
+
+		g.Token = "wrong"
+		if _, err := g.Fetch(context.Background(), v, []Platform{p}); err == nil || !strings.Contains(err.Error(), "GITHUB_TOKEN") {
+			t.Errorf("wrong token: %v", err)
+		}
+	})
+
+	t.Run("rate limited without token", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "API rate limit exceeded", http.StatusForbidden)
+		}))
+		t.Cleanup(srv.Close)
+		g := &GitHub{API: srv.URL, HaveGH: func() bool { return false }}
+		if _, err := g.Resolve(context.Background()); err == nil || !strings.Contains(err.Error(), "rate limit") {
+			t.Errorf("rate limit error = %v", err)
+		}
+	})
 }
 
 func TestGitHubFallsBackToAPIWhenGHIsNotLoggedIn(t *testing.T) {
 	files, _ := newFixture(t, "v2.0.0")
-	srv := apiServer(t, "v2.0.0", files, "tok")
+	srv := apiServer(t, "v2.0.0", files, "")
 	r := &fakeRunner{authOK: false}
-	g := &GitHub{Token: "tok", API: srv.URL, Run: r.run, HaveGH: func() bool { return true }}
+	g := &GitHub{API: srv.URL, Run: r.run, HaveGH: func() bool { return true }}
 	if _, err := g.Fetch(context.Background(), "v2.0.0", []Platform{{"linux", "arm64"}}); err != nil {
 		t.Fatal(err)
 	}

@@ -70,9 +70,10 @@ func newUpdateCmd() *cobra.Command {
 		Long: `Install a telepane release on this machine, and with --hosts on your other
 machines too, then restart their daemons.
 
-Releases come from the private GitHub repository: through the gh CLI when it
-is installed and logged in, else through the API with $GITHUB_TOKEN or
-$GH_TOKEN. The download is checked against the release's checksums.txt.
+Releases come from GitHub: through the gh CLI when it is installed and
+logged in, else directly from the GitHub API (using $GITHUB_TOKEN or
+$GH_TOKEN if set). The download is checked against the release's
+checksums.txt.
 --from-build builds the current source tree instead (run it in a checkout),
 which replaces copying binaries around by hand.
 

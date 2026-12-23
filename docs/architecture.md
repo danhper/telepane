@@ -466,8 +466,8 @@ handshake was rejected.
 
 Machines can run different versions, and an old daemon answers "unknown
 method" to new requests, so there is one command that updates the fleet:
-`telepane update`. Binaries come from GitHub releases of the private repository
-(built by `.github/workflows/release.yml` on a `v*` tag: four archives and a
+`telepane update`. Binaries come from GitHub releases (built by
+`.github/workflows/release.yml` on a `v*` tag: four archives and a
 `checksums.txt`), through the `gh` CLI or the REST API (`internal/release`), or
 from a local cross-compile with `--from-build`. The checksum is verified before
 anything is installed.

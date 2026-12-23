@@ -104,7 +104,7 @@ telepane update --from-build --hosts all  # cross-compile this source tree and d
 
 - Shows the plan (host, platform, current and target version) and prompts before proceeding unless `--yes` is passed.
 - Binaries are verified against `checksums.txt`, written atomically (keeping the prior binary as `telepane.old`), and restarted via systemd/launchd. Daemons started manually install the binary and ask to be restarted.
-- Uses the `gh` CLI when available, or the GitHub API with `GITHUB_TOKEN` / `GH_TOKEN`.
+- Downloads releases from GitHub directly (using the `gh` CLI, `GITHUB_TOKEN`, or `GH_TOKEN` when available).
 - Offline hosts or daemons predating remote updates are reported and skipped (update an old daemon once via `scripts/install.sh` and future `telepane update` calls will manage it).
 - `telepane hosts` shows each machine's version and platform, and `telepane doctor` warns when versions differ.
 
