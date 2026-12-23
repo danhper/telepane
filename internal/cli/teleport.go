@@ -442,7 +442,7 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	opened := false
 	if src.self && fin.Pane != "" && !viewer && !f.noOpen && !toLocal {
 		if localTmux != nil {
-			_, _ = openWindow(ctx, localTmux, newTarget, f.toAddr, "", true)
+			_, _ = openWindow(ctx, localTmux, newTarget, f.toAddr, "", true, false, -1)
 			opened = true
 		}
 	}
@@ -463,7 +463,7 @@ func runTeleport(cmd *cobra.Command, target string, f teleportFlags) error {
 	if localTmux == nil {
 		return nil
 	}
-	_, err = openWindow(ctx, localTmux, newTarget, f.toAddr, "", true)
+	_, err = openWindow(ctx, localTmux, newTarget, f.toAddr, "", true, false, -1)
 	return err
 }
 

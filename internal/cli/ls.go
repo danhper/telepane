@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -41,7 +42,7 @@ type lsDoc struct {
 }
 
 func newLsCmd() *cobra.Command {
-	var asJSON bool
+	var asJSON, quiet bool
 	var only string
 	cmd := &cobra.Command{
 		Use:   "ls",
@@ -65,19 +66,29 @@ offline is listed with how long ago it was seen. Pass the PANE column to
 				enc.SetIndent("", "  ")
 				return enc.Encode(doc)
 			}
+			if quiet {
+				for _, h := range doc.Hosts {
+					for _, p := range h.Panes {
+						fmt.Fprintln(cmd.OutOrStdout(), p.Ref)
+					}
+				}
+				return nil
+			}
 			printPanes(cmd.OutOrStdout(), doc)
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "print only HOST:%PANE refs, one per line")
 	cmd.Flags().StringVar(&only, "host", "", "only this host")
+	_ = cmd.RegisterFlagCompletionFunc("host", completeHosts(true))
 	return cmd
 }
 
 func collectPanes(cmd *cobra.Command, cfg *config.Config, only string) (*lsDoc, error) {
 	doc := &lsDoc{Hosts: []lsHost{}}
 	local := server.ShortHostname()
-	if only == "" || only == local {
+	if only == "" || strings.EqualFold(only, local) {
 		panes, err := fleet.ListPanes(cmd.Context(), cfg.Target(), cfg.Inventory.Options)
 		if err != nil && !errors.Is(err, fleet.ErrNoServer) {
 			return nil, fmt.Errorf("list local panes: %w", err)
@@ -95,7 +106,7 @@ func collectPanes(cmd *cobra.Command, cfg *config.Config, only string) (*lsDoc, 
 		return nil, fmt.Errorf("read host cache: %w", err)
 	}
 	for _, hf := range hosts {
-		if (only != "" && hf.Host != only) || hf.Host == local {
+		if (only != "" && !strings.EqualFold(hf.Host, only)) || strings.EqualFold(hf.Host, local) {
 			continue
 		}
 		doc.Hosts = append(doc.Hosts, lsHost{
