@@ -9,9 +9,11 @@ uses a private network namespace, so it changes nothing on the machine.
 ## What is compared
 
 - **tp**: `telepane attach` in a pseudo-terminal, against a daemon.
-- **ssh**: a byte-stream baseline that does what ssh plus `tmux attach` does,
-  without the encryption: `tmux attach` in a pseudo-terminal on the remote end,
-  its bytes copied over one TCP connection. Real ssh cannot be faster than this.
+- **ssh** in the table refers to a byte-stream model of SSH + tmux.
+  The benchmark runs `tmux attach` in a pseudo-terminal on the remote end
+  and copies bytes in both directions over one unencrypted TCP connection.
+  Actual SSH latency may differ because the benchmark runs no SSH client
+  or server.
 
 Both go through the same shaped loopback link, with the same pane size and the
 same typing rhythm.

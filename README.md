@@ -30,9 +30,9 @@ Built for terminal workflows that redraw heavily—especially coding agents like
 
 ### Typing latency under load
 
-Median keystroke echo latency compared against a plain SSH + `tmux attach` byte stream over simulated links (see [`docs/benchmark.md`](docs/benchmark.md)):
+We measured median keystroke echo latency over simulated links. To model SSH + tmux, the [benchmark](docs/benchmark.md) streams `tmux attach` output over plain TCP without running SSH or encrypting the traffic. A result of `>3,000 ms` means at least half the samples exceeded the three-second timeout.
 
-| Link & workload | telepane | SSH + tmux baseline |
+| Link & workload | telepane | tmux over plain TCP |
 |---|---|---|
 | Quiet screen (LAN) | 4 ms | 1 ms |
 | Scrolling output (49 ms RTT, 0.5% loss) | 69 ms | 518 ms |
