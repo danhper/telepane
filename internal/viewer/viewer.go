@@ -74,6 +74,8 @@ type Options struct {
 	Images    ImageSource
 	PutImage  PutImageFunc
 	PasteKeys [][]byte
+	// Predict controls speculative local echo of typed keys.
+	Predict PredictMode
 }
 
 // Run shows the pane until it ends. It returns a short message for the user
@@ -108,7 +110,7 @@ func Run(ctx context.Context, o Options) (message string, err error) {
 	if err := p.Start(); err != nil {
 		return "", fmt.Errorf("terminal: %w", err)
 	}
-	v := &viewer{o: o, log: o.Logger, p: p, cols: cols, rows: rows}
+	v := &viewer{o: o, log: o.Logger, p: p, cols: cols, rows: rows, predict: newPredictor(o.Predict)}
 	return v.run(ctx)
 }
 
@@ -181,11 +183,14 @@ type viewer struct {
 	retry     *time.Timer
 	backoff   time.Duration
 
-	connNotice string
-	lagNotice  string
-	lagTimer   *time.Timer
-	evNotice   string
-	evTimer    *time.Timer
+	connNotice   string
+	lagNotice    string
+	lagTimer     *time.Timer
+	evNotice     string
+	evTimer      *time.Timer
+	predict      predictor
+	predictTimer *time.Timer
+	predictDirty bool
 
 	escState   detachEscState
 	escBracket bracketTracker
@@ -230,6 +235,8 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 	v.evTimer.Stop()
 	v.lagTimer = time.NewTimer(time.Hour)
 	v.lagTimer.Stop()
+	v.predictTimer = time.NewTimer(time.Hour)
+	v.predictTimer.Stop()
 	v.pasteTimer = time.NewTimer(time.Hour)
 	v.pasteTimer.Stop()
 	v.pasteCh = make(chan pasteResult, 1)
@@ -251,6 +258,7 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 		v.retry.Stop()
 		v.evTimer.Stop()
 		v.lagTimer.Stop()
+		v.predictTimer.Stop()
 		v.pasteTimer.Stop()
 	}()
 
@@ -296,6 +304,7 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 			if v.onInput(chunk) {
 				return "detached", nil
 			}
+			err = v.flushPredictPaint()
 		case rerr := <-inputErr:
 			v.log.Debug("terminal read ended", "err", rerr)
 			return errTerminalClosed.Error(), nil
@@ -328,6 +337,15 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 			}
 		case <-v.lagTimer.C:
 			err = v.updateLag(time.Now())
+		case <-v.predictTimer.C:
+			now := time.Now()
+			changed := v.predict.onTick(now)
+			v.armPredictTimer(now)
+			if changed && v.state != nil {
+				if perr := v.p.Paint(v.predict.Apply(v.state, now)); perr != nil {
+					err = fmt.Errorf("terminal: %w", perr)
+				}
+			}
 		case <-v.evTimer.C:
 			v.evNotice = ""
 			err = v.refreshNotice()
@@ -543,6 +561,11 @@ func (v *viewer) drop(why string) {
 		v.lagTimer.Stop()
 	}
 	v.lagNotice = ""
+	if v.predictTimer != nil {
+		v.predictTimer.Stop()
+	}
+	v.predict.reset()
+	v.predictDirty = false
 	v.escBracket.reset()
 	v.pasteBracket.reset()
 	close(s.stop)
@@ -637,6 +660,15 @@ func (v *viewer) sendInput(p pendingInput) bool {
 	s.lag.noteInput(seq, now)
 	if s.gotFrame {
 		v.armLagTimer(now)
+		if v.escBracket.in || v.pasteBracket.in {
+			if v.predict.shouldShow(now) {
+				v.predictDirty = true
+			}
+			v.predict.killEpoch()
+		} else if v.predict.onInput(seq, p.data, v.state, now) {
+			v.predictDirty = true
+		}
+		v.armPredictTimer(now)
 	}
 	return true
 }
@@ -816,6 +848,11 @@ func (v *viewer) onResize() error {
 	}
 	v.cols, v.rows = cols, rows
 	v.p.Resize(cols, rows)
+	v.predict.reset()
+	if v.predictTimer != nil {
+		v.predictTimer.Stop()
+	}
+	v.predictDirty = false
 	var perr error
 	if v.shown != nil {
 		perr = v.p.Paint(v.shown)
@@ -873,7 +910,10 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 			v.p.Scrollback(m.History, m.HistoryReset && v.owned)
 		}
 		v.owned = v.owned || s.scrollback
-		if perr := v.p.Paint(next); perr != nil {
+		now := time.Now()
+		v.predict.onFrame(next, m.InputSeq, m.Full, now)
+		v.armPredictTimer(now)
+		if perr := v.p.Paint(v.predict.Apply(next, now)); perr != nil {
 			return "", false, fmt.Errorf("terminal: %w", perr)
 		}
 		if m.InputSeq > 0 {
@@ -886,14 +926,16 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 				return "", false, err
 			}
 		}
-		if err := v.updateLag(time.Now()); err != nil {
+		if err := v.updateLag(now); err != nil {
 			return "", false, err
 		}
 		v.send(&wire.Ack{Frame: m.ID})
 	case *wire.Pong:
 		now := time.Now()
 		v.log.Debug("round trip", "rtt", time.Duration(now.UnixNano()-m.T))
-		s.lag.confirmPing(m.T)
+		confirmedSeq := s.lag.confirmPing(m.T)
+		v.predict.onPong(confirmedSeq, now)
+		v.armPredictTimer(now)
 		if err := v.updateLag(now); err != nil {
 			return "", false, err
 		}

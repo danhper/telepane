@@ -36,11 +36,17 @@ func eventually(t *testing.T, what string, cond func() bool) {
 func fast(t *testing.T) {
 	t.Helper()
 	type timings struct {
-		ping, silence, bmin, bmax, dialErr, age, notice, write time.Duration
-		lagProbe, lagThresh, lagTick                           time.Duration
-		bytes, queue                                           int
+		ping, silence, bmin, bmax, dialErr, age, notice, write  time.Duration
+		lagProbe, lagThresh, lagTick                            time.Duration
+		predRTT, predShow, predUnderline, predWindow, predGrace time.Duration
+		bytes, queue                                            int
 	}
-	old := timings{pingInterval, silenceTimeout, backoffMin, backoffMax, dialErrDelay, inputMaxAge, noticeTTL, writeTimeout, lagProbeDelay, lagThreshold, lagTickInterval, inputMaxBytes, outQueueLen}
+	old := timings{
+		pingInterval, silenceTimeout, backoffMin, backoffMax, dialErrDelay, inputMaxAge, noticeTTL, writeTimeout,
+		lagProbeDelay, lagThreshold, lagTickInterval,
+		predictRTTThreshold, predictShowDelay, predictUnderlineDelay, predictShowWindow, predictGraceWindow,
+		inputMaxBytes, outQueueLen,
+	}
 	pingInterval = time.Hour
 	silenceTimeout = time.Hour
 	backoffMin = time.Millisecond
@@ -56,6 +62,7 @@ func fast(t *testing.T) {
 		pingInterval, silenceTimeout, backoffMin, backoffMax, dialErrDelay = old.ping, old.silence, old.bmin, old.bmax, old.dialErr
 		inputMaxAge, noticeTTL, writeTimeout = old.age, old.notice, old.write
 		lagProbeDelay, lagThreshold, lagTickInterval = old.lagProbe, old.lagThresh, old.lagTick
+		predictRTTThreshold, predictShowDelay, predictUnderlineDelay, predictShowWindow, predictGraceWindow = old.predRTT, old.predShow, old.predUnderline, old.predWindow, old.predGrace
 		inputMaxBytes, outQueueLen = old.bytes, old.queue
 	})
 }

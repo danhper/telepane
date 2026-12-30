@@ -126,6 +126,17 @@ func TestAttachRejectsABadScrollback(t *testing.T) {
 	}
 }
 
+func TestAttachRejectsABadPredict(t *testing.T) {
+	cmd := NewRoot()
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{"attach", "--predict", "bogus", "duvel:%12"})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "--predict") {
+		t.Fatalf("--predict bogus: err = %v, want a refusal that names the flag", err)
+	}
+}
+
 func TestTerminalScrollback(t *testing.T) {
 	// Outside tmux nothing is known about the terminal.
 	t.Setenv("TMUX", "")

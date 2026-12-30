@@ -27,11 +27,11 @@ import (
 func init() { register(newAttachCmd) }
 
 func newAttachCmd() *cobra.Command {
-	var addr, logFile string
+	var addr, logFile, predict string
 	var readOnly bool
 	scrollback := -1
 	cmd := &cobra.Command{
-		Use:   "attach [--addr HOST:PORT] [--read-only] [--scrollback LINES] [--log-file PATH] TARGET",
+		Use:   "attach [--addr HOST:PORT] [--read-only] [--scrollback LINES] [--predict MODE] [--log-file PATH] TARGET",
 		Short: "Show a tmux pane from another machine in this terminal",
 		Long: `Show a tmux pane that runs on another machine in this terminal and send
 your keystrokes to it.
@@ -53,19 +53,26 @@ scrollback holds.`,
 			if cmd.Flags().Changed("scrollback") && (scrollback < 0 || scrollback > config.MaxScrollback) {
 				return fmt.Errorf("--scrollback %d is not between 0 and %d", scrollback, config.MaxScrollback)
 			}
-			return runAttach(cmd, args[0], addr, readOnly, scrollback, logFile)
+			if cmd.Flags().Changed("predict") {
+				if _, err := parsePredictMode(predict); err != nil {
+					return fmt.Errorf("--predict %w", err)
+				}
+			}
+			return runAttach(cmd, args[0], addr, readOnly, scrollback, predict, logFile)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", "", "daemon address HOST:PORT")
 	cmd.Flags().BoolVar(&readOnly, "read-only", false, "watch only: send no input and never resize the pane")
 	cmd.Flags().IntVar(&scrollback, "scrollback", -1, "lines of the pane's history to keep in this terminal's scrollback (0: none)")
+	cmd.Flags().StringVar(&predict, "predict", "", "speculative local echo: adaptive, always, or never")
 	cmd.Flags().StringVar(&logFile, "log-file", "", "append viewer debug logs to this file")
 	return cmd
 }
 
 // runAttach is `telepane attach`; `telepane open` runs it too when it is not
-// inside tmux. A negative scrollback means the configured number of lines.
-func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollback int, logFile string) error {
+// inside tmux. A negative scrollback means the configured number of lines; an
+// empty predict uses the configured viewer.predict mode.
+func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollback int, predict, logFile string) error {
 	in, ok := cmd.InOrStdin().(*os.File)
 	if !ok {
 		return errors.New("attach needs an interactive terminal: stdin is not a terminal")
@@ -95,6 +102,13 @@ func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollbac
 	if scrollback < 0 {
 		scrollback = cfg.Viewer.Scrollback
 	}
+	if predict == "" {
+		predict = cfg.Viewer.Predict
+	}
+	predictMode, err := parsePredictMode(predict)
+	if err != nil {
+		return err
+	}
 	scrollback, inTmux := terminalScrollback(cmd.Context(), scrollback)
 	out, ok := cmd.OutOrStdout().(*os.File)
 	if !ok {
@@ -118,7 +132,7 @@ func runAttach(cmd *cobra.Command, target, addr string, readOnly bool, scrollbac
 	hostname, _, _ = strings.Cut(hostname, ".")
 	o := viewer.Options{
 		Addr: daddr, Pane: pane, Label: label, ReadOnly: readOnly,
-		Scrollback: scrollback, ClearSaves: inTmux,
+		Scrollback: scrollback, ClearSaves: inTmux, Predict: predictMode,
 		Host: hostname, Version: Version, Term: t, Logger: logger,
 	}
 	if err := clipboardOptions(&o, cfg.Viewer); err != nil {
@@ -260,6 +274,20 @@ func clipboardOptions(o *viewer.Options, cfg config.Viewer) error {
 		}
 	}
 	return nil
+}
+
+// parsePredictMode maps a config or flag value to a viewer.PredictMode.
+func parsePredictMode(s string) (viewer.PredictMode, error) {
+	switch s {
+	case "", config.PredictAdaptive:
+		return viewer.PredictAdaptive, nil
+	case config.PredictAlways:
+		return viewer.PredictAlways, nil
+	case config.PredictNever:
+		return viewer.PredictNever, nil
+	default:
+		return viewer.PredictNever, fmt.Errorf("%q is not one of adaptive, always, never", s)
+	}
 }
 
 // multiSink sets every clipboard it holds.

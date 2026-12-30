@@ -102,6 +102,11 @@ type Viewer struct {
 	// clipboard into the remote pane, such as "ctrl+v". An empty list turns
 	// image paste off. Nil means the default, ctrl+v.
 	ImagePasteKeys []string `toml:"image_paste_keys"`
+	// Predict controls speculative local echo of typed keys: "adaptive" (the
+	// default; displays predictions when latency rises or a packet stalls once
+	// the remote program has confirmed echoing), "always" (displays predictions
+	// immediately), or "never".
+	Predict string `toml:"predict"`
 }
 
 // Clipboard modes.
@@ -110,6 +115,13 @@ const (
 	ClipboardTmux  = "tmux"
 	ClipboardOSC52 = "osc52"
 	ClipboardOff   = "off"
+)
+
+// Prediction modes, in Viewer.Predict.
+const (
+	PredictAdaptive = "adaptive"
+	PredictAlways   = "always"
+	PredictNever    = "never"
 )
 
 // DefaultImagePasteKeys is Viewer.ImagePasteKeys when the config does not set
@@ -171,7 +183,12 @@ func Default() *Config {
 	return &Config{
 		Listen: Listen{Port: wire.DefaultPort},
 		Peers:  Peers{Discover: true},
-		Viewer: Viewer{Scrollback: DefaultScrollback, Clipboard: ClipboardAuto, ImagePasteKeys: DefaultImagePasteKeys},
+		Viewer: Viewer{
+			Scrollback:     DefaultScrollback,
+			Clipboard:      ClipboardAuto,
+			ImagePasteKeys: DefaultImagePasteKeys,
+			Predict:        PredictAdaptive,
+		},
 		Notify: Notify{Route: RouteActive, AwayAfter: DefaultAwayAfter},
 	}
 }
@@ -242,6 +259,13 @@ func (c *Config) validate() error {
 		if _, err := KeyEncodings(k); err != nil {
 			return fmt.Errorf("viewer.image_paste_keys: %w", err)
 		}
+	}
+	switch c.Viewer.Predict {
+	case "":
+		c.Viewer.Predict = PredictAdaptive
+	case PredictAdaptive, PredictAlways, PredictNever:
+	default:
+		return fmt.Errorf("viewer.predict %q is not one of adaptive, always, never", c.Viewer.Predict)
 	}
 	switch c.Notify.Route {
 	case RouteActive, RouteLocal, RouteAll:

@@ -996,4 +996,4 @@ goes after an hour, when the next teleport starts there.
 3. Scrollback sync for programs that use the main screen (done), clipboard and
    bell (done), notification routing, image paste (done), `new --host`, `open`.
 4. tmux-agents integration: host badge and remote rows in the sidebar.
-5. If the benchmark calls for it: QUIC transport, local echo prediction.
+5. Local echo prediction (done); if the benchmark calls for it: QUIC transport.
