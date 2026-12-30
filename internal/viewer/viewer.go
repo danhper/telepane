@@ -158,6 +158,7 @@ type session struct {
 	silence   *time.Timer
 	helloCols int
 	helloRows int
+	lag       lagState
 	// scrollback reports that the daemon sends the pane's history on this
 	// connection. The viewer then shows a pane that is on its main screen on
 	// the terminal's main screen, whose scrollback receives that history.
@@ -181,6 +182,8 @@ type viewer struct {
 	backoff   time.Duration
 
 	connNotice string
+	lagNotice  string
+	lagTimer   *time.Timer
 	evNotice   string
 	evTimer    *time.Timer
 
@@ -225,6 +228,8 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 	v.retry.Stop()
 	v.evTimer = time.NewTimer(time.Hour)
 	v.evTimer.Stop()
+	v.lagTimer = time.NewTimer(time.Hour)
+	v.lagTimer.Stop()
 	v.pasteTimer = time.NewTimer(time.Hour)
 	v.pasteTimer.Stop()
 	v.pasteCh = make(chan pasteResult, 1)
@@ -245,6 +250,7 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 		}
 		v.retry.Stop()
 		v.evTimer.Stop()
+		v.lagTimer.Stop()
 		v.pasteTimer.Stop()
 	}()
 
@@ -318,8 +324,10 @@ func (v *viewer) run(ctx context.Context) (string, error) {
 			v.drop("silence")
 		case <-pings.C:
 			if v.sess != nil {
-				v.send(&wire.Ping{T: time.Now().UnixNano()})
+				v.sendPing(time.Now())
 			}
+		case <-v.lagTimer.C:
+			err = v.updateLag(time.Now())
 		case <-v.evTimer.C:
 			v.evNotice = ""
 			err = v.refreshNotice()
@@ -531,6 +539,10 @@ func (v *viewer) drop(why string) {
 	v.sess = nil
 	v.state = nil
 	v.sent = nil
+	if v.lagTimer != nil {
+		v.lagTimer.Stop()
+	}
+	v.lagNotice = ""
 	v.escBracket.reset()
 	v.pasteBracket.reset()
 	close(s.stop)
@@ -612,11 +624,21 @@ func (v *viewer) sendAt(m wire.Message, at time.Time) bool {
 
 // sendInput queues p, as typed at p.at, for the daemon.
 func (v *viewer) sendInput(p pendingInput) bool {
-	if v.sess == nil {
+	s := v.sess
+	if s == nil {
 		return false
 	}
-	v.sess.seq++
-	return v.sendAt(&wire.Input{Seq: v.sess.seq, Data: p.data}, p.at)
+	s.seq++
+	seq := s.seq
+	if !v.sendAt(&wire.Input{Seq: seq, Data: p.data}, p.at) {
+		return false
+	}
+	now := time.Now()
+	s.lag.noteInput(seq, now)
+	if s.gotFrame {
+		v.armLagTimer(now)
+	}
+	return true
 }
 
 type detachEscState int
@@ -808,10 +830,13 @@ func (v *viewer) onResize() error {
 	return nil
 }
 
-// refreshNotice shows the connection notice, else the daemon's notice, else
-// nothing.
+// refreshNotice shows the connection notice, else the lag notice, else the
+// daemon's notice, else nothing.
 func (v *viewer) refreshNotice() error {
 	text := v.connNotice
+	if text == "" {
+		text = v.lagNotice
+	}
 	if text == "" {
 		text = v.evNotice
 	}
@@ -851,6 +876,9 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 		if perr := v.p.Paint(next); perr != nil {
 			return "", false, fmt.Errorf("terminal: %w", perr)
 		}
+		if m.InputSeq > 0 {
+			s.lag.confirmInput(m.InputSeq)
+		}
 		if !s.gotFrame {
 			s.gotFrame = true
 			v.connNotice = ""
@@ -858,9 +886,17 @@ func (v *viewer) onMessage(m wire.Message) (msg string, end bool, err error) {
 				return "", false, err
 			}
 		}
+		if err := v.updateLag(time.Now()); err != nil {
+			return "", false, err
+		}
 		v.send(&wire.Ack{Frame: m.ID})
 	case *wire.Pong:
-		v.log.Debug("round trip", "rtt", time.Duration(time.Now().UnixNano()-m.T))
+		now := time.Now()
+		v.log.Debug("round trip", "rtt", time.Duration(now.UnixNano()-m.T))
+		s.lag.confirmPing(m.T)
+		if err := v.updateLag(now); err != nil {
+			return "", false, err
+		}
 	case *wire.Event:
 		switch m.Kind {
 		case wire.EventExit:
