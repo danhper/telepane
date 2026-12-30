@@ -268,7 +268,9 @@ func (r *Rig) openLoad(kind Kind, flags string) (*instance, error) {
 	var cmd *exec.Cmd
 	switch kind {
 	case Telepane:
-		args := append([]string{"attach", "--addr", r.addr}, r.cfg.AttachArgs...)
+		// Disable local echo by default so the benchmark measures remote echo
+		// latency; AttachArgs can still override --predict.
+		args := append([]string{"attach", "--addr", r.addr, "--predict", "never"}, r.cfg.AttachArgs...)
 		cmd = exec.Command(r.cfg.Telepane, append(args, pane)...)
 		cmd.Env = r.telepaneEnv()
 	default:

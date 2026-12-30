@@ -24,7 +24,7 @@ type ProbeResult struct {
 // The pane must be running the load program (benchload), whose echo is what
 // the tokens are found by; start it with -rate 0 for a quiet screen.
 func Probe(telepane, target string, samples, warmup int, timeout time.Duration) (*ProbeResult, error) {
-	cmd := exec.Command(telepane, "attach", target)
+	cmd := exec.Command(telepane, "attach", "--predict", "never", target)
 	cmd.Env = append(cleanEnv(), "TERM=xterm-256color")
 	c, err := StartClient(cmd)
 	if err != nil {

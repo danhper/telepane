@@ -77,6 +77,7 @@ func newConfigCmd() *cobra.Command {
 			} else {
 				fmt.Fprintf(out, "image paste:  off\n")
 			}
+			fmt.Fprintf(out, "predict:      %s\n", cfg.Viewer.Predict)
 			fmt.Fprintf(out, "notify:       route=%s, away_after=%s\n", cfg.Notify.Route, cfg.Notify.AwayAfter)
 			if len(cfg.Notify.Command) > 0 {
 				fmt.Fprintf(out, "notify cmd:   %s\n", strings.Join(cfg.Notify.Command, " "))

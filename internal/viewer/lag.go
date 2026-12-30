@@ -85,7 +85,7 @@ func (l *lagState) notePing(t int64, now time.Time, inputSeq uint64) {
 	}
 }
 
-func (l *lagState) confirmPing(t int64) {
+func (l *lagState) confirmPing(t int64) uint64 {
 	idx := -1
 	for i, p := range l.pings {
 		if p.t == t {
@@ -94,19 +94,21 @@ func (l *lagState) confirmPing(t int64) {
 		}
 	}
 	if idx < 0 {
-		return
+		return 0
 	}
 	// TCP delivers in order, so a Pong for this Ping proves every earlier Ping
 	// and every Input sent before it reached the daemon's readLoop.
-	if seq := l.pings[idx].inputSeq; seq > 0 {
+	seq := l.pings[idx].inputSeq
+	if seq > 0 {
 		l.confirmInput(seq)
 	}
 	if idx+1 == len(l.pings) {
 		l.pings = l.pings[:0]
-		return
+		return seq
 	}
 	n := copy(l.pings, l.pings[idx+1:])
 	l.pings = l.pings[:n]
+	return seq
 }
 
 func (l *lagState) needsProbe(now time.Time) bool {

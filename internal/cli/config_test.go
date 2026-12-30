@@ -24,7 +24,7 @@ func TestConfigOutputAndMissingExplicitConfig(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"not found, using defaults", "clipboard:", "image paste:", "notify:"} {
+	for _, want := range []string{"not found, using defaults", "clipboard:", "image paste:", "predict:      adaptive", "notify:"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("default config output missing %q:\n%s", want, out.String())
 		}
@@ -52,6 +52,7 @@ options = ["@pane_role"]
 [viewer]
 clipboard = "tmux"
 image_paste_keys = []
+predict = "always"
 
 [notify]
 route = "all"
@@ -76,6 +77,7 @@ command = ["my-notify", "{title}"]
 		"pane options: @pane_role",
 		"clipboard:    tmux",
 		"image paste:  off",
+		"predict:      always",
 		"notify:       route=all, away_after=5m",
 		"notify cmd:   my-notify {title}",
 	} {

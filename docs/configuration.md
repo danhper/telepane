@@ -34,6 +34,7 @@ include = ["*/panes/*.json", "*/activity/*.jsonl"]
 scrollback = 10000           # lines of remote history kept locally (0 disables)
 clipboard = "auto"           # where remote copies go: auto, tmux, osc52, off
 image_paste_keys = ["ctrl+v"] # keys that paste a local image remotely ([] disables)
+predict = "adaptive"         # speculative local echo: adaptive, always, never
 
 [notify]
 route = "active"             # "active" (last-used host), "local", or "all"
@@ -77,6 +78,18 @@ Agent TUIs (Claude Code, Codex, opencode, etc.) read the clipboard on the machin
 4. If no image is on your clipboard, `Ctrl+V` passes through immediately.
 
 Limits: images over 20 MiB are ignored; uploads taking longer than 5 seconds time out and send `Ctrl+V` alone. Set `viewer.image_paste_keys = []` to disable.
+
+### Local Echo Prediction
+
+On high-latency or lossy links, the viewer can speculatively echo printable characters, Backspace, and Left/Right arrow edits on the cursor row before the remote pane's frame returns, using `Frame.InputSeq` to verify and replace predictions as authoritative frames arrive.
+
+Modes for `viewer.predict` (or `attach --predict MODE`):
+
+- `"adaptive"` *(default)*: stays hidden until the remote program confirms two character echoes (so password prompts and vim normal mode are never echoed), then displays predictions when echo latency exceeds 30 ms or an unconfirmed keystroke stalls for 50 ms. Predictions unconfirmed for 100 ms are underlined until confirmed.
+- `"always"`: displays editable key predictions immediately (underlining after 100 ms).
+- `"never"`: disables speculative local echo.
+
+Prediction automatically pauses when the remote cursor is hidden, inside bracketed pastes, on control/escape keys, and at TUI box-drawing borders.
 
 ## Notifications
 

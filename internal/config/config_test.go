@@ -33,6 +33,9 @@ func TestMissingFileGivesDefaults(t *testing.T) {
 	if cfg.Viewer.Scrollback != DefaultScrollback {
 		t.Fatalf("default scrollback = %d, want %d", cfg.Viewer.Scrollback, DefaultScrollback)
 	}
+	if cfg.Viewer.Predict != PredictAdaptive {
+		t.Fatalf("default predict = %q, want %q", cfg.Viewer.Predict, PredictAdaptive)
+	}
 }
 
 func TestViewerScrollback(t *testing.T) {
@@ -106,6 +109,7 @@ func TestLoadRejectsMistakes(t *testing.T) {
 		"path is empty":            "[[mirror]]\nname = \"a\"\n",
 		"viewer.scrollback -1":     "[viewer]\nscrollback = -1\n",
 		"viewer.scrollback 100001": "[viewer]\nscrollback = 100001\n",
+		"viewer.predict":           "[viewer]\npredict = \"sometimes\"\n",
 	}
 	for want, content := range cases {
 		_, err := Load(write(t, content))
