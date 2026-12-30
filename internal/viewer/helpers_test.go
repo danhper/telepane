@@ -37,9 +37,10 @@ func fast(t *testing.T) {
 	t.Helper()
 	type timings struct {
 		ping, silence, bmin, bmax, dialErr, age, notice, write time.Duration
+		lagProbe, lagThresh, lagTick                           time.Duration
 		bytes, queue                                           int
 	}
-	old := timings{pingInterval, silenceTimeout, backoffMin, backoffMax, dialErrDelay, inputMaxAge, noticeTTL, writeTimeout, inputMaxBytes, outQueueLen}
+	old := timings{pingInterval, silenceTimeout, backoffMin, backoffMax, dialErrDelay, inputMaxAge, noticeTTL, writeTimeout, lagProbeDelay, lagThreshold, lagTickInterval, inputMaxBytes, outQueueLen}
 	pingInterval = time.Hour
 	silenceTimeout = time.Hour
 	backoffMin = time.Millisecond
@@ -48,9 +49,13 @@ func fast(t *testing.T) {
 	inputMaxAge = 5 * time.Second
 	inputMaxBytes = 4096
 	noticeTTL = time.Hour
+	lagProbeDelay = time.Hour
+	lagThreshold = time.Hour
+	lagTickInterval = time.Hour
 	t.Cleanup(func() {
 		pingInterval, silenceTimeout, backoffMin, backoffMax, dialErrDelay = old.ping, old.silence, old.bmin, old.bmax, old.dialErr
 		inputMaxAge, noticeTTL, writeTimeout = old.age, old.notice, old.write
+		lagProbeDelay, lagThreshold, lagTickInterval = old.lagProbe, old.lagThresh, old.lagTick
 		inputMaxBytes, outQueueLen = old.bytes, old.queue
 	})
 }

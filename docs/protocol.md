@@ -141,11 +141,15 @@ The server keeps the newest state only:
 
 ### Liveness and reconnect
 
-The viewer sends `Ping` every 2 s. If nothing arrives from the server for 6 s it
-closes the connection and reconnects with backoff (100 ms doubling to 2 s). On
-reconnect it sends a fresh `Hello` and receives a full frame, with a history
-reset when it asked for scrollback. The server treats
-a silent client the same way and tears the session down after 15 s.
+The viewer sends `Ping` every 2 s. If typed input goes 200 ms without a frame
+reporting its `InputSeq`, the viewer also sends a `Ping` to distinguish a silent
+program (such as a password prompt) from a stalled link; when input or a `Ping`
+remains unanswered for 500 ms it shows a waiting notice in the top-right corner
+until a confirming frame or `Pong` arrives. If nothing arrives from the server
+for 6 s it closes the connection and reconnects with backoff (100 ms doubling to
+2 s). On reconnect it sends a fresh `Hello` and receives a full frame, with a
+history reset when it asked for scrollback. The server treats a silent client
+the same way and tears the session down after 15 s.
 
 Input typed while the link is down is kept for at most 5 s and 4 kB and sent
 after the reconnect; anything beyond that is dropped, so that old keystrokes do
